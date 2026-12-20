@@ -287,14 +287,32 @@ describe('garbage collected during a call into JavaScript', () => {
 	});
 });
 
-describe('a VM that crashed', () => {
+describe('Durable Object identity', () => {
 	class Base {
 		constructor(readonly ctx: unknown, readonly env: unknown) {}
 	}
 
-	function state(name: string): unknown {
+	function state(name: string): object {
 		return { name, blockConcurrencyWhile: async (callback: () => Promise<unknown>) => callback() };
 	}
+
+	it('keeps distinct ids when constructors overlap', async () => {
+		const worker = luaWorker(`local Counter = require('worker').DurableObject()
+			function Counter.new(ctx)
+				ctx:pause()
+				return setmetatable({ name = ctx.name }, Counter)
+			end
+			function Counter:get() return self.name end
+			return { Counter = Counter }`);
+		interface Counter {
+			get(): Promise<string>;
+		}
+		const Counter = worker.durableObject('Counter', Base as never, ['get']) as unknown as new (ctx: unknown, env: unknown) => Counter;
+		const make = (name: string) => new Counter({ ...state(name), pause: () => Promise.resolve() }, {});
+		const first = make('first');
+		const second = make('second');
+		expect(await Promise.all([first.get(), second.get()])).toEqual(['first', 'second']);
+	});
 
 	it('makes each Durable Object\'s Lua instance again in the VM that replaces it, never reaching another object\'s', async () => {
 		const worker = luaWorker(String.raw`local worker = require('worker')

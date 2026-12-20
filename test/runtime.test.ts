@@ -159,6 +159,22 @@ describe('values between Lua and JavaScript', () => {
 			return doubled:join(',')`)).toBe('2,4,6');
 	});
 
+	it('preserves a leading UTF-8 BOM in response bytes', async () => {
+		expect(await run(`${js}
+			local body = string.char(239, 187, 191) .. 'ok'
+			return tostring(js.frombytes(worker.Response.new(body):arrayBuffer()) == body)`)).toBe('true');
+	});
+
+	it('keeps header pairs and respects explicit content types', async () => {
+		expect(await run(`${js}
+			local headers = { { 'x-test', 'hello' } }
+			local text = worker.Response.text('ok', { headers = headers })
+			headers[2] = { 'Content-Type', 'custom/type' }
+			local html = worker.Response.html('ok', { headers = headers })
+			return text.headers:get('x-test') .. '|' .. text.headers:get('content-type') .. '|' .. html.headers:get('content-type')`))
+			.toBe('hello|text/plain;charset=UTF-8|custom/type');
+	});
+
 	it('keeps binary strings intact through js.tobytes and js.frombytes', async () => {
 		expect(await run(`${js}
 			local bytes = {}
@@ -627,6 +643,13 @@ describe('worker helpers', () => {
 		expect(await run(`${js}
 			local obj = g.JSON.parse('{"end": 5, "then": 1}')
 			return obj.end_ .. ' ' .. obj.then_`)).toBe('5 1');
+	});
+
+	it('skips malformed cookies and trims long whitespace runs around the first equals sign', async () => {
+		expect(await run(`${js}
+			local gap = string.rep(' ', 4096)
+			local c = worker.cookies.parse(gap .. 'bad; key' .. gap .. '=' .. gap .. 'a=b' .. gap .. '; empty=   ')
+			return c.key .. '|' .. c.empty`)).toBe('a=b|');
 	});
 
 	it('parses and serializes cookies', async () => {

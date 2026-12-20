@@ -149,8 +149,10 @@ end
 -- Creates an instance of an exported Durable Object class and returns its id
 function events.construct(name, ctx, env)
 	nextObject = nextObject + 1
-	objects[nextObject] = instantiate(export(name), ctx, env)
-	return nextObject
+	-- The constructor can yield while another object is being made.
+	local id = nextObject
+	objects[id] = instantiate(export(name), ctx, env)
+	return id
 end
 
 function events.invoke(id, method, ...)

@@ -288,7 +288,8 @@ export class LuaVM {
 	});
 
 	readonly #encoder = new TextEncoder();
-	readonly #decoder = new TextDecoder();
+	// A leading U+FEFF is part of the Lua string.
+	readonly #decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
 	readonly #wasm: Exports;
 	readonly #hostCalls: Imports;

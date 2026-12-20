@@ -35,7 +35,7 @@ local function withHeader(init, name, value)
 	local headers = result.headers
 	if headers == nil then
 		result.headers = { [name] = value }
-	elseif type(headers) == 'table' then
+	elseif type(headers) == 'table' and headers[1] == nil then
 		local copy = {}
 		local found = false
 		for key, item in pairs(headers) do
@@ -200,6 +200,15 @@ end
 
 worker.cookies = {}
 
+-- Scan from the first non-space to the last without retrying a whitespace run at every position.
+local function trim(text)
+	local first = text:find('%S')
+	if not first then
+		return ''
+	end
+	return text:match('^.*%S', first)
+end
+
 -- The cookies of a Request, its Headers or a Cookie header, as name = value
 function worker.cookies.parse(source)
 	local header = source
@@ -208,9 +217,13 @@ function worker.cookies.parse(source)
 	end
 	local cookies = {}
 	for pair in (header or ''):gmatch('[^;]+') do
-		local name, value = pair:match('^%s*([^=]-)%s*=%s*(.-)%s*$')
-		if name and name ~= '' and cookies[name] == nil then
-			cookies[name] = unescape(value:match('^"(.*)"$') or value)
+		local equals = pair:find('=', 1, true)
+		if equals then
+			local name = trim(pair:sub(1, equals - 1))
+			if name ~= '' and cookies[name] == nil then
+				local value = trim(pair:sub(equals + 1))
+				cookies[name] = unescape(value:match('^"(.*)"$') or value)
+			end
 		end
 	end
 	return cookies
