@@ -39,12 +39,13 @@ npx workers-lua init
 npx wrangler dev
 ```
 
-`workers-lua init` writes four files:
+`workers-lua init` writes:
 
 - `wrangler.jsonc`, set up to build with workers-lua
 - `src/main.lua`, your Worker
 - `test/main.test.lua`, a test
 - `.luarc.json`, for types in your editor
+- `.gitignore`
 
 `wrangler dev` rebuilds as `src/` changes, and `wrangler deploy` builds before it uploads.
 
@@ -52,8 +53,10 @@ npx wrangler dev
 
 The docs are at [workers-lua.jross.dev](https://workers-lua.jross.dev/docs), built from the Markdown in [docs/](docs):
 
-- [Getting started](https://workers-lua.jross.dev/docs/getting-started), with a list of [examples](examples)
+- [Getting started](https://workers-lua.jross.dev/docs/getting-started)
+- [Examples](https://workers-lua.jross.dev/examples), each a whole Worker from [examples/](examples)
 - [Handlers and exports](https://workers-lua.jross.dev/docs/handlers): fetch and the other handlers, Durable Objects, RPC, entrypoints and Workflows
+- [Bindings](https://workers-lua.jross.dev/docs/bindings): KV, D1, R2, Durable Objects, Queues and service bindings from Lua
 - [Types](https://workers-lua.jross.dev/docs/types) for the Lua language server
 - [Testing](https://workers-lua.jross.dev/docs/testing) with `*.test.lua`, the Workers Vitest integration or a test server (`createTestHarness` or `@cloudflare/test-server`)
 - [JavaScript values](https://workers-lua.jross.dev/docs/js-values), [the worker module](https://workers-lua.jross.dev/docs/worker-module), [the router](https://workers-lua.jross.dev/docs/router) and [errors](https://workers-lua.jross.dev/docs/errors)
