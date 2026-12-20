@@ -76,6 +76,15 @@ describe('workers-lua test', () => {
 	});
 });
 
+// Removes the link to this repository without following it: a junction on Windows is a directory, elsewhere a symlink is a file
+function removeLink(link: string): void {
+	if (process.platform === 'win32') {
+		fs.rmdirSync(link);
+	} else {
+		fs.unlinkSync(link);
+	}
+}
+
 // A copy of an example under .cache, with workers-lua linked into its node_modules as npm install would put it, so its
 // npm test runs as in a project of its own (its other dependencies resolve from this repository's node_modules)
 function installExample(name: string): string {
@@ -83,7 +92,7 @@ function installExample(name: string): string {
 	const link = path.join(dir, 'node_modules', 'workers-lua');
 	if (fs.existsSync(link)) {
 		// removed before the copy, so the removal can't follow the link into this repository
-		fs.rmdirSync(link);
+		removeLink(link);
 	}
 	fs.rmSync(dir, { recursive: true, force: true });
 	const source = path.join(root, 'examples', name);
@@ -107,7 +116,7 @@ describe('the examples\' own tests', () => {
 			expect(output).toMatch(/\d+ passed, 0 failed/);
 			expect(output).toMatch(/Tests\s+\d+ passed/);
 		} finally {
-			fs.rmdirSync(path.join(dir, 'node_modules', 'workers-lua'));
+			removeLink(path.join(dir, 'node_modules', 'workers-lua'));
 		}
 	}, 180000);
 });

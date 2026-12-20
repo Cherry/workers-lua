@@ -52,4 +52,11 @@ export default [
 			'n/no-unsupported-features/node-builtins': 'off',
 		},
 	},
+	{
+		files: ['bench/apps/cgull/build.mjs'],
+		rules: {
+			// imports cgull from the app's own node_modules, which only its npm install makes
+			'n/no-missing-import': 'off',
+		},
+	},
 ];
