@@ -1,0 +1,65 @@
+// Builds an example Worker from its folder and runs it in workerd (through Miniflare) with the bindings its wrangler config
+// declares, so each example's config lives in one place.
+import path from 'node:path';
+
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import { unstable_getMiniflareWorkerOptions, unstable_readConfig } from 'wrangler';
+
+import { build } from '../../src/build.js';
+
+type V4Options = Parameters<typeof convertV4MiniflareOptions>[0];
+export type WorkerOptions = Extract<V4Options, { workers: unknown; }>['workers'][number];
+export type SharedOptions = Omit<V4Options, 'workers' | keyof WorkerOptions>;
+
+const root = path.resolve(import.meta.dirname, '..', '..');
+
+export function exampleDir(name: string): string {
+	return path.join(root, 'examples', name);
+}
+
+/** The Miniflare options of an example Worker: its build output, with the bindings of its wrangler.jsonc. */
+export function exampleWorker(name: string, overrides: Partial<WorkerOptions> = {}): WorkerOptions {
+	const dir = exampleDir(name);
+	const outDir = path.join(dir, 'build');
+	// relative imports, since Miniflare loads modules from disk without resolving packages
+	const relative = (file: string) => path.relative(outDir, path.join(root, file)).split(path.sep).join('/');
+	const { outFile, dataFile, wasmFile, kernelsFile } = build({
+		root: dir,
+		imports: { runtime: relative('dist/runtime/index.js'), wasm: relative('wasm/lua.wasm') },
+	});
+	const config = unstable_readConfig({ config: path.join(dir, 'wrangler.jsonc') });
+	const { workerOptions } = unstable_getMiniflareWorkerOptions(config);
+	return {
+		...(workerOptions as WorkerOptions),
+		name: config.name,
+		modulesRoot: root,
+		modules: [
+			{ type: 'ESModule', path: outFile },
+			{ type: 'Data', path: dataFile },
+			{ type: 'ESModule', path: path.join(root, 'dist', 'runtime', 'index.js') },
+			{ type: 'CompiledWasm', path: wasmFile },
+			...(kernelsFile ? [{ type: 'CompiledWasm' as const, path: kernelsFile }] : []),
+		],
+		...overrides,
+	} as WorkerOptions;
+}
+
+/**
+ * Starts Miniflare with example Workers, the first answering dispatchFetch. Trigger handlers are on, so tests can POST to
+ * /cdn-cgi/local/scheduled and /cdn-cgi/local/email.
+ */
+export async function startWorkers(workers: WorkerOptions[], shared: SharedOptions = {}): Promise<Miniflare> {
+	const mf = new Miniflare(convertV4MiniflareOptions({ unsafeTriggerHandlers: true, ...shared, workers }));
+	await mf.ready;
+	return mf;
+}
+
+/** Starts Miniflare with one example Worker. */
+export function startExample(name: string, overrides: Partial<WorkerOptions> = {}, shared: SharedOptions = {}): Promise<Miniflare> {
+	return startWorkers([exampleWorker(name, overrides)], shared);
+}
+
+/** A response's JSON body, typed for the test reading it. */
+export async function json<T>(response: { json(): Promise<unknown>; }): Promise<T> {
+	return await response.json() as T;
+}

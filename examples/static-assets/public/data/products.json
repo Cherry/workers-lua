@@ -1,0 +1,5 @@
+[
+	{ "id": 1, "name": "Moon lamp", "price": 2500 },
+	{ "id": 2, "name": "Coroutine mug", "price": 1200 },
+	{ "id": 3, "name": "Metatable poster", "price": 900 }
+]

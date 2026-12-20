@@ -1,0 +1,14 @@
+{
+	"name": "bench-cgull",
+	"private": true,
+	"type": "module",
+	"engines": {
+		"node": ">=24"
+	},
+	"scripts": {
+		"build": "node build.mjs"
+	},
+	"devDependencies": {
+		"create-cgull": "0.8.0"
+	}
+}

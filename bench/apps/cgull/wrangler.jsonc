@@ -1,0 +1,11 @@
+{
+	"$schema": "../../../node_modules/wrangler/config-schema.json",
+	"name": "bench-cgull",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"kv_namespaces": [{ "binding": "KV", "id": "bench" }],
+	"build": {
+		"command": "node build.mjs",
+		"watch_dir": "src"
+	}
+}

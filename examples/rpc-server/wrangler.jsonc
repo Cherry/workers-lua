@@ -1,0 +1,13 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "rpc-server-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"vars": {
+		"VERSION": "1.0"
+	}
+}

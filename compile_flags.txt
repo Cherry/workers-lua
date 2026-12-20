@@ -1,0 +1,7 @@
+--target=wasm32-wasip1
+-std=c17
+-I.cache/lua-patched
+-include
+csrc/wasi_config.h
+-D_WASI_EMULATED_PROCESS_CLOCKS
+-DWL_BUILD_ID=0

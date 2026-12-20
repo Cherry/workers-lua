@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<title>Lua shop</title>
+	<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+	<h1>Lua shop</h1>
+	<ul id="products"></ul>
+	<script>
+		// a single-page app: any path that isn't a file loads this page, and the API answers from Lua
+		fetch('/api/products')
+			.then(response => response.json())
+			.then(({ products }) => {
+				document.getElementById('products').innerHTML = products.map(product => `<li>${product.name}</li>`).join('');
+			});
+	</script>
+</body>
+</html>

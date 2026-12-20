@@ -1,0 +1,25 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "scheduled-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"triggers": {
+		// times are UTC; test locally with npx wrangler dev --test-scheduled, then curl "http://localhost:8787/__scheduled?cron=*/5+*+*+*+*"
+		"crons": [
+			"*/5 * * * *",
+			"0 3 * * *"
+		]
+	},
+	"vars": {
+		"HEALTH_URL": "https://status.example.com/health"
+	},
+	"kv_namespaces": [
+		{
+			"binding": "CHECKS"
+		}
+	]
+}

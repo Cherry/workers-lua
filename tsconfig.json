@@ -1,0 +1,32 @@
+{
+	"compilerOptions": {
+		"target": "es2025",
+		"module": "preserve",
+		"moduleResolution": "bundler",
+		"lib": [
+			"es2025",
+			"dom"
+		],
+		"types": [
+			"node"
+		],
+		"strict": true,
+		"noUncheckedIndexedAccess": true,
+		"skipLibCheck": true,
+		"declaration": true,
+		"sourceMap": true,
+		"verbatimModuleSyntax": true,
+		"noEmit": true
+	},
+	"include": [
+		"src",
+		"test",
+		"scripts",
+		"bench/*.ts",
+		"bench/apps/*.ts",
+		"*.ts"
+	],
+	"exclude": [
+		"test/fixtures"
+	]
+}

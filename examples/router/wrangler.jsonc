@@ -1,0 +1,14 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "router-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"vars": {
+		// use a secret in production: npx wrangler secret put ADMIN_TOKEN
+		"ADMIN_TOKEN": "let-me-in"
+	}
+}

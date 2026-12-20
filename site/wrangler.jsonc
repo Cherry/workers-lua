@@ -1,0 +1,18 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "workers-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"workers_dev": true,
+	"build": {
+		"command": "node scripts/copy-docs.ts && npx workers-lua build",
+		"watch_dir": ["src", "../docs"]
+	},
+	"assets": {
+		"directory": "./public",
+		"binding": "ASSETS"
+	},
+	"observability": {
+		"enabled": true
+	}
+}

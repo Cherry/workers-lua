@@ -1,0 +1,8 @@
+{
+	"name": "bench-lua",
+	"private": true,
+	"type": "module",
+	"devDependencies": {
+		"workers-lua": "file:../../.."
+	}
+}

@@ -1,0 +1,15 @@
+{
+	"name": "router-lua",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "wrangler dev",
+		"deploy": "wrangler deploy",
+		"test": "workers-lua test && vitest run"
+	},
+	"devDependencies": {
+		"vitest": "5.1.2",
+		"workers-lua": "file:../..",
+		"wrangler": "4.171.1"
+	}
+}

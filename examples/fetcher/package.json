@@ -1,0 +1,13 @@
+{
+	"name": "fetcher-lua",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "wrangler dev",
+		"deploy": "wrangler deploy"
+	},
+	"devDependencies": {
+		"workers-lua": "file:../..",
+		"wrangler": "4.171.1"
+	}
+}

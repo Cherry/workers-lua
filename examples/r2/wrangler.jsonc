@@ -1,0 +1,17 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "r2-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"r2_buckets": [
+		{
+			// wrangler deploy creates the bucket on first deploy if it doesn't exist
+			"binding": "BUCKET",
+			"bucket_name": "lua-files"
+		}
+	]
+}

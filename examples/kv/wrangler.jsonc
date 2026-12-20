@@ -1,0 +1,16 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "kv-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"kv_namespaces": [
+		{
+			// wrangler deploy creates the namespace on first deploy, since it has no id yet
+			"binding": "NOTES"
+		}
+	]
+}

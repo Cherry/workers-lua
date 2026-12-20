@@ -1,0 +1,21 @@
+[package]
+name = "bench-rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+worker = "0.9.0"
+worker-macros = "0.9.0"
+
+# The workers-rs templates set no profile, so opt-level stays at release's default of 3.
+[profile.release]
+lto = true
+codegen-units = 1
+
+# Drops Wasm function names, like cgull's --strip-all; worker-build advises this over strip = true.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O"]

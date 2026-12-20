@@ -1,0 +1,7 @@
+{
+	"name": "lua-tests",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"vars": { "GREETING": "Hello" },
+	"kv_namespaces": [{ "binding": "STORE" }]
+}
