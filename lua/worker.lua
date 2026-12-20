@@ -243,24 +243,102 @@ end
 local URLSAFE = js.tojs({ alphabet = 'base64url', omitPadding = true })
 local URLSAFE_DECODE = js.tojs({ alphabet = 'base64url' })
 
+-- Base64 and hex in Lua, for Node 24, which lacks Uint8Array's methods for them that workerd has. They're checked for
+-- on each call rather than at load, as a build records the loaded library in Node into the snapshot workerd starts from.
+local B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+local B64_VALUES = {}
+for i = 1, #B64 do
+	B64_VALUES[B64:byte(i)] = i - 1
+end
+local URLSAFE_CHARS = { ['+'] = '-', ['/'] = '_', ['='] = '' }
+local STANDARD_CHARS = { ['-'] = '+', ['_'] = '/' }
+
+local function b64(value)
+	return B64:sub(value + 1, value + 1)
+end
+
+local function base64Encode(data, urlsafe)
+	local out = {}
+	for i = 1, #data, 3 do
+		local a, b, c = data:byte(i, i + 2)
+		local n = (a << 16) | ((b or 0) << 8) | (c or 0)
+		local third = '='
+		local fourth = '='
+		if b then
+			third = b64((n >> 6) & 63)
+		end
+		if c then
+			fourth = b64(n & 63)
+		end
+		out[#out + 1] = b64(n >> 18) .. b64((n >> 12) & 63) .. third .. fourth
+	end
+	local text = table.concat(out)
+	if urlsafe then
+		text = text:gsub('[+/=]', URLSAFE_CHARS)
+	end
+	return text
+end
+
+local function base64Decode(text, urlsafe)
+	text = text:gsub('%s', ''):gsub('=?=$', '')
+	if urlsafe then
+		if text:find('[+/]') then
+			error('invalid base64url', 3)
+		end
+		text = text:gsub('[-_]', STANDARD_CHARS)
+	end
+	if #text % 4 == 1 or text:find('[^%w+/]') then
+		error('invalid base64', 3)
+	end
+	local out = {}
+	for i = 1, #text, 4 do
+		local group = text:sub(i, i + 3)
+		local n = 0
+		for j = 1, 4 do
+			n = (n << 6) | (B64_VALUES[group:byte(j)] or 0)
+		end
+		out[#out + 1] = string.char(n >> 16, (n >> 8) & 255, n & 255):sub(1, #group - 1)
+	end
+	return table.concat(out)
+end
+
 worker.base64 = {}
 
 -- Base64 of a string's bytes; urlsafe uses the URL alphabet without padding
 function worker.base64.encode(data, urlsafe)
+	if not Uint8Array.fromBase64 then
+		return base64Encode(data, urlsafe)
+	end
 	return js.tobytes(data):toBase64(urlsafe and URLSAFE or nil)
 end
 
 function worker.base64.decode(text, urlsafe)
+	if not Uint8Array.fromBase64 then
+		return base64Decode(text, urlsafe)
+	end
 	return js.frombytes(Uint8Array.fromBase64(text, urlsafe and URLSAFE_DECODE or nil))
 end
 
 worker.hex = {}
 
 function worker.hex.encode(data)
+	if not Uint8Array.fromHex then
+		return (data:gsub('.', function(char)
+			return ('%02x'):format(char:byte())
+		end))
+	end
 	return js.tobytes(data):toHex()
 end
 
 function worker.hex.decode(text)
+	if not Uint8Array.fromHex then
+		if #text % 2 == 1 or text:find('%X') then
+			error('invalid hex', 2)
+		end
+		return (text:gsub('%x%x', function(pair)
+			return string.char(tonumber(pair, 16))
+		end))
+	end
 	return js.frombytes(Uint8Array.fromHex(text))
 end
 

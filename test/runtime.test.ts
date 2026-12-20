@@ -475,6 +475,42 @@ describe('worker helpers', () => {
 			.toBe('AP/+aGk= AP_-aGk 00fffe6869');
 	});
 
+	it('encodes base64 and hex in Lua where Uint8Array lacks its methods for them, as in Node 24', async () => {
+		const removed = [[Uint8Array, 'fromBase64'], [Uint8Array, 'fromHex'], [Uint8Array.prototype, 'toBase64'], [Uint8Array.prototype, 'toHex']] as const;
+		const descriptors = removed.map(([owner, name]) => Object.getOwnPropertyDescriptor(owner, name));
+		for (const [owner, name] of removed) {
+			Reflect.deleteProperty(owner, name);
+		}
+		try {
+			expect(await run(String.raw`${js}
+				local all = {}
+				for i = 0, 255 do all[#all + 1] = string.char(i) end
+				all = table.concat(all)
+				assert(worker.base64.decode(worker.base64.encode(all)) == all)
+				assert(worker.base64.decode(worker.base64.encode(all, true), true) == all)
+				assert(worker.hex.decode(worker.hex.encode(all)) == all)
+				assert(worker.hex.decode('00FFfe') == '\0\255\254')
+				assert(not pcall(worker.base64.decode, 'a$b='))
+				assert(not pcall(worker.base64.decode, 'a+b/', true))
+				assert(not pcall(worker.hex.decode, 'abc'))
+				local out = {}
+				for _, text in ipairs({ '', 'f', 'fo', 'foo', 'foob', 'fooba', 'foobar' }) do
+					local encoded = worker.base64.encode(text)
+					assert(worker.base64.decode(encoded) == text and worker.base64.decode((encoded:gsub('=', ''))) == text)
+					out[#out + 1] = encoded
+				end
+				return table.concat(out, ' ') .. ' ' .. worker.base64.encode('\0\255\254hi', true) .. ' ' .. worker.hex.encode('\0\255\254hi')`))
+				.toBe(' Zg== Zm8= Zm9v Zm9vYg== Zm9vYmE= Zm9vYmFy AP_-aGk 00fffe6869');
+		} finally {
+			for (const [index, [owner, name]] of removed.entries()) {
+				const descriptor = descriptors[index];
+				if (descriptor) {
+					Object.defineProperty(owner, name, descriptor);
+				}
+			}
+		}
+	});
+
 	it('hashes, signs and checks passwords', async () => {
 		expect(await run(`${js}
 			local hmac = worker.hex.encode(worker.crypto.hmac('sha256', 'key', 'The quick brown fox jumps over the lazy dog'))
