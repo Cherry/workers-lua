@@ -43,6 +43,7 @@ export interface WranglerConfig {
 	images?: Binding;
 	version_metadata?: Binding;
 	env?: Record<string, WranglerConfig>;
+	previews?: WranglerConfig;
 }
 
 const WRANGLER_CONFIGS = ['wrangler.jsonc', 'wrangler.json', 'wrangler.toml'];
@@ -63,9 +64,9 @@ export function readConfig(file: string): WranglerConfig {
 	return parseJsonc(text, undefined, { allowTrailingComma: true }) as WranglerConfig;
 }
 
-/** The top level and each named environment, which bind and migrate separately. */
+/** The top level and each named environment, with the previews block of each, which bind and migrate separately. */
 export function sections(config: WranglerConfig): WranglerConfig[] {
-	return [config, ...Object.values(config.env ?? {})];
+	return [config, ...Object.values(config.env ?? {})].flatMap(section => (section.previews ? [section, section.previews] : [section]));
 }
 
 function sorted(names: Iterable<string>): string[] {

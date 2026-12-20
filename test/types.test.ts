@@ -69,7 +69,7 @@ describe('Lua definitions', () => {
 });
 
 describe('envTypes', () => {
-	it('types every binding of every environment, with string vars as their values', () => {
+	it('types every binding of every environment and preview, with string vars as their values', () => {
 		const types = envTypes({
 			kv_namespaces: [{ binding: 'CACHE' }],
 			durable_objects: { bindings: [{ name: 'ROOMS', class_name: 'Room' }] },
@@ -77,7 +77,8 @@ describe('envTypes', () => {
 			services: [{ binding: 'AUTH' }],
 			ai: { binding: 'AI' },
 			vars: { MODE: 'production', LIMIT: 10, RATIO: 0.5, DEBUG: false, LIST: ['a'], NOTE: 'say "hi"' },
-			env: { staging: { kv_namespaces: [{ binding: 'CACHE' }], vars: { MODE: 'staging' } } },
+			env: { staging: { kv_namespaces: [{ binding: 'CACHE' }], vars: { MODE: 'staging' }, previews: { vars: { MODE: 'review' } } } },
+			previews: { vars: { MODE: 'preview' } },
 		}, ['API_KEY', 'my-secret'], 'wrangler.jsonc');
 		expect(types).toBe([
 			'---@meta _',
@@ -92,7 +93,7 @@ describe('envTypes', () => {
 			'---@field JOBS Queue',
 			'---@field LIMIT integer',
 			'---@field LIST table',
-			'---@field MODE "production"|"staging"',
+			'---@field MODE "production"|"preview"|"staging"|"review"',
 			'---@field ["my-secret"] string',
 			'---@field NOTE string',
 			'---@field RATIO number',
