@@ -14,5 +14,7 @@
 	},
 	"observability": {
 		"enabled": true
-	}
+	},
+	// lets Workers Builds make a preview of each pull request with wrangler preview
+	"previews": {}
 }
