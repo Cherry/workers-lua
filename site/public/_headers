@@ -5,6 +5,9 @@
 /docs/*
   Content-Type: text/markdown; charset=utf-8
 
+/examples/:example/README.md
+  Content-Type: text/markdown; charset=utf-8
+
 # Preview and version URLs, which put a name before the Worker's; the pages the Worker renders send this themselves
 https://:preview-workers-lua.:subdomain.workers.dev/*
   X-Robots-Tag: noindex

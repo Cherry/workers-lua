@@ -1,7 +1,8 @@
--- The workers-lua website. Files in public/ are served before the Worker runs; it renders the home page and the
--- docs, whose Markdown is copied into public/docs/ by the build and read here through the assets binding.
+-- The workers-lua website. Files in public/ are served before the Worker runs; it renders the home page, the docs and
+-- the examples. The build copies the docs' Markdown and the examples into public/, read here through the assets binding.
 local Router = require('worker.router')
 local docs = require('docs')
+local examples = require('examples')
 local home = require('home')
 local layout = require('layout')
 local markdown = require('markdown')
@@ -53,20 +54,46 @@ local function notFound(_, route)
 	return page(route, layout.page({ title = 'Not found', body = body, origin = route.url.origin }), 404)
 end
 
+-- A function that gives the text of a file the build copied into the assets, from its path
+local function reader(route)
+	return function(path)
+		local response = route.env.ASSETS:fetch(route.url.origin .. path)
+		if not response.ok then
+			error(path .. ' is missing from the assets: run the build, which copies it')
+		end
+		return response:text()
+	end
+end
+
 router:get('/docs/:slug', function(request, route)
 	local entry = pages.bySlug[route.params.slug]
 	if not entry then
 		return notFound(request, route)
 	end
 	local origin = route.url.origin
-	local url = origin .. '/docs/' .. entry.slug
+	local url = origin .. entry.href
 	if not rendered[url] then
-		local response = route.env.ASSETS:fetch(url .. '.md')
-		if not response.ok then
-			error('docs/' .. entry.slug .. '.md is missing from the assets: run the build, which copies it')
-		end
-		rendered[url] = docs.page(entry, markdown.render(response:text()), origin)
+		rendered[url] = docs.page(entry, markdown.render(reader(route)(entry.href .. '.md')), origin)
 	end
+	return page(route, rendered[url])
+end)
+
+router:get('/examples', function(_, route)
+	local origin = route.url.origin
+	local url = origin .. '/examples'
+	rendered[url] = rendered[url] or examples.list(reader(route), origin)
+	return page(route, rendered[url])
+end)
+
+router:get('/examples/:slug', function(request, route)
+	local read = reader(route)
+	local example = examples.index(read).bySlug[route.params.slug]
+	if not example then
+		return notFound(request, route)
+	end
+	local origin = route.url.origin
+	local url = origin .. example.href
+	rendered[url] = rendered[url] or examples.page(example, read, origin)
 	return page(route, rendered[url])
 end)
 

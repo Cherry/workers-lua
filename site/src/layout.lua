@@ -7,10 +7,16 @@ local M = {}
 
 M.REPOSITORY = 'https://github.com/Cherry/workers-lua'
 
+-- The classes take their fills from the stylesheet, so the crescent shows on a light ground as well as a dark one
 local LOGO =
-	[[<svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><circle cx="15" cy="17" r="11" fill="#e9e6df"/><circle cx="19" cy="13" r="8" fill="#111113"/><circle cx="26" cy="6" r="3.5" fill="#f0c060"/></svg>]]
+	[[<svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><circle class="body" cx="15" cy="17" r="11"/><circle class="cut" cx="19" cy="13" r="8"/><circle class="star" cx="26" cy="6" r="3.5"/></svg>]]
 
--- options: title, description, body (HTML), class for the <body>, and origin, which the page is served from
+-- Hidden until site.js shows it, since it needs the script to work
+local THEME_TOGGLE =
+	[[<button class="theme" type="button" hidden><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg></button>]]
+
+-- options: title, description, body (HTML), class for the <body>, origin, which the page is served from, and markdown,
+-- the path of the same page as Markdown
 function M.page(options)
 	local title = 'workers-lua'
 	if options.title then
@@ -18,6 +24,10 @@ function M.page(options)
 	end
 	title = escape(title)
 	local description = escape(options.description or 'Write Cloudflare Workers in Lua.')
+	local alternate = ''
+	if options.markdown then
+		alternate = '<link rel="alternate" type="text/markdown" href="' .. escape(options.origin .. options.markdown) .. '">\n'
+	end
 	return table.concat({
 		'<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n',
 		'<meta name="viewport" content="width=device-width, initial-scale=1">\n',
@@ -42,7 +52,10 @@ function M.page(options)
 		'<meta property="og:image:height" content="630">\n',
 		'<meta property="og:image:alt" content="Write Cloudflare Workers in Lua, beside a Worker written in Lua.">\n',
 		'<meta name="twitter:card" content="summary_large_image">\n',
-		'<meta name="color-scheme" content="dark">\n',
+		'<meta name="color-scheme" content="light dark">\n',
+		-- not deferred: it sets a theme chosen with the toggle before the page paints, and the CSP allows no inline script
+		'<script src="/theme.js"></script>\n',
+		alternate,
 		'<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n',
 		'<link rel="preconnect" href="https://fonts.googleapis.com">\n',
 		'<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>\n',
@@ -56,10 +69,12 @@ function M.page(options)
 		'<a class="brand" href="/">',
 		LOGO,
 		'workers-lua</a>',
-		'<nav aria-label="Site"><a href="/docs/getting-started">Docs</a><a href="/docs/getting-started#examples">Examples</a>',
+		'<nav aria-label="Site"><a href="/docs/getting-started">Docs</a><a href="/examples">Examples</a>',
 		'<a href="/docs/performance">Performance</a><a href="',
 		M.REPOSITORY,
-		'">GitHub</a></nav>',
+		'">GitHub</a>',
+		THEME_TOGGLE,
+		'</nav>',
 		'</div></header>\n',
 		options.body,
 		'\n<footer class="bottom"><div class="wrap">',

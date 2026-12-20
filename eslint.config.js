@@ -29,6 +29,8 @@ export default [
 			'bench/out/**',
 			'bench/apps/*/package-lock.json',
 			'site/package-lock.json',
+			// copies of examples/, which is linted where it is
+			'site/public/examples/**',
 		],
 	},
 

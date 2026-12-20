@@ -18,11 +18,22 @@ describe('markdown', function()
 		expect(markdown.slug('JavaScript tests with the test server')):toBe('javascript-tests-with-the-test-server')
 	end)
 
-	it('points links at docs pages and the repository', function()
+	it('points links at docs pages, examples and the repository', function()
 		expect(markdown.href('testing.md')):toBe('/docs/testing')
 		expect(markdown.href('handlers.md#exports')):toBe('/docs/handlers#exports')
-		expect(markdown.href('../examples/kv')):toBe('https://github.com/Cherry/workers-lua/tree/main/examples/kv')
+		expect(markdown.href('../examples/kv')):toBe('/examples/kv')
+		expect(markdown.href('../examples')):toBe('/examples')
+		expect(markdown.href('../bench/README.md')):toBe('https://github.com/Cherry/workers-lua/tree/main/bench/README.md')
 		expect(markdown.href('https://lua.org')):toBe('https://lua.org')
+		expect(markdown.href('#lua-tests')):toBe('#lua-tests')
+	end)
+
+	it('resolves the links of an example from its own folder', function()
+		expect(markdown.href('../../docs/testing.md#lua-tests', 'examples/kv')):toBe('/docs/testing#lua-tests')
+		expect(markdown.href('../rpc-server', 'examples/rpc-client')):toBe('/examples/rpc-server')
+		expect(markdown.href('test/notes.test.lua', 'examples/kv')):toBe(
+			'https://github.com/Cherry/workers-lua/tree/main/examples/kv/test/notes.test.lua'
+		)
 	end)
 
 	it('escapes HTML and leaves code spans alone', function()

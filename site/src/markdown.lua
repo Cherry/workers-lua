@@ -14,21 +14,38 @@ function M.slug(text)
 	return (text:lower():gsub('[^%w%s%-]', ''):gsub('%s', '-'))
 end
 
--- Links between docs pages go to their pages here, and links elsewhere in the repository go to GitHub
-function M.href(url)
-	local page, fragment = url:match('^([%w%-]+)%.md(#?.*)$')
+-- Where a link in a Markdown file goes. A relative one is resolved from the file's folder (base, docs unless given):
+-- docs pages and examples go to their pages here, and anything else in the repository goes to GitHub
+function M.href(url, base)
+	if url:find('^%a[%w+.-]*:') or url:find('^[#/]') then
+		return url
+	end
+	local path, fragment = url:match('^([^#]*)(.*)$')
+	local segments = {}
+	for segment in ((base or 'docs') .. '/' .. path):gmatch('[^/]+') do
+		if segment == '..' then
+			segments[#segments] = nil
+		elseif segment ~= '.' then
+			segments[#segments + 1] = segment
+		end
+	end
+	local resolved = table.concat(segments, '/')
+	local page = resolved:match('^docs/([%w%-]+)%.md$')
 	if page then
 		return '/docs/' .. page .. fragment
 	end
-	local path = url:match('^%.%./(.*)$')
-	if path then
-		return REPOSITORY .. path
+	local example = resolved:match('^examples/([%w%-]+)$')
+	if example then
+		return '/examples/' .. example .. fragment
 	end
-	return url
+	if resolved == 'examples' then
+		return '/examples'
+	end
+	return REPOSITORY .. resolved .. fragment
 end
 
 -- Inline Markdown: code spans are set aside first, so nothing inside them is formatted
-function M.inline(text)
+function M.inline(text, base)
 	local spans = {}
 	text = text:gsub('`([^`]+)`', function(code)
 		spans[#spans + 1] = '<code>' .. escape(code) .. '</code>'
@@ -36,7 +53,7 @@ function M.inline(text)
 	end)
 	text = escape(text)
 	text = text:gsub('%[([^%]]+)%]%(([^%)%s]+)%)', function(label, url)
-		local href = M.href((url:gsub('&amp;', '&')))
+		local href = M.href((url:gsub('&amp;', '&')), base)
 		local external = ''
 		if href:find('^https?://') then
 			external = ' rel="noopener"'
@@ -67,7 +84,7 @@ local function isDelimiterRow(line)
 	return line ~= nil and line:find('^%s*|?%s*:?%-+:?%s*|') ~= nil
 end
 
-local function renderTable(lines, i, out)
+local function renderTable(lines, i, out, base)
 	local header = cells(lines[i])
 	local aligns = {}
 	for index, cell in ipairs(cells(lines[i + 1])) do
@@ -79,14 +96,14 @@ local function renderTable(lines, i, out)
 	end
 	local parts = { '<div class="table"><table><thead><tr>' }
 	for index, cell in ipairs(header) do
-		parts[#parts + 1] = '<th' .. aligns[index] .. '>' .. M.inline(cell) .. '</th>'
+		parts[#parts + 1] = '<th' .. aligns[index] .. '>' .. M.inline(cell, base) .. '</th>'
 	end
 	parts[#parts + 1] = '</tr></thead><tbody>'
 	i = i + 2
 	while lines[i] and lines[i]:find('^%s*|') do
 		parts[#parts + 1] = '<tr>'
 		for index, cell in ipairs(cells(lines[i])) do
-			parts[#parts + 1] = '<td' .. (aligns[index] or '') .. '>' .. M.inline(cell) .. '</td>'
+			parts[#parts + 1] = '<td' .. (aligns[index] or '') .. '>' .. M.inline(cell, base) .. '</td>'
 		end
 		parts[#parts + 1] = '</tr>'
 		i = i + 1
@@ -96,7 +113,7 @@ local function renderTable(lines, i, out)
 	return i
 end
 
-local function renderList(lines, i, out)
+local function renderList(lines, i, out, base)
 	local ordered = lines[i]:find('^%d+%.%s') ~= nil
 	local items = {}
 	while lines[i] do
@@ -114,7 +131,7 @@ local function renderList(lines, i, out)
 	local tag = ordered and 'ol' or 'ul'
 	local parts = { '<' .. tag .. '>' }
 	for _, item in ipairs(items) do
-		parts[#parts + 1] = '<li>' .. M.inline(item) .. '</li>'
+		parts[#parts + 1] = '<li>' .. M.inline(item, base) .. '</li>'
 	end
 	parts[#parts + 1] = '</' .. tag .. '>'
 	out[#out + 1] = table.concat(parts)
@@ -151,8 +168,9 @@ local function startsBlock(lines, i)
 		or (line:find('^%s*|') and isDelimiterRow(lines[i + 1]))
 end
 
--- A page: its title (the first heading), its HTML without that heading, and its second level headings
-function M.render(source)
+-- A page: its title (the first heading), its HTML without that heading, and its second level headings. base is the
+-- folder the Markdown file is in, for its relative links
+function M.render(source, base)
 	local lines = {}
 	for line in (source:gsub('\r\n', '\n') .. '\n'):gmatch('(.-)\n') do
 		lines[#lines + 1] = line
@@ -177,20 +195,20 @@ function M.render(source)
 				if level == 2 then
 					sections[#sections + 1] = { id = id, title = plain(heading) }
 				end
-				out[#out + 1] = ('<h%d id="%s"><a href="#%s">%s</a></h%d>'):format(level, id, id, M.inline(heading), level)
+				out[#out + 1] = ('<h%d id="%s"><a href="#%s">%s</a></h%d>'):format(level, id, id, M.inline(heading, base), level)
 			end
 			i = i + 1
 		elseif line:find('^%s*|') and isDelimiterRow(lines[i + 1]) then
-			i = renderTable(lines, i, out)
+			i = renderTable(lines, i, out, base)
 		elseif line:find('^[%-%*]%s') or line:find('^%d+%.%s') then
-			i = renderList(lines, i, out)
+			i = renderList(lines, i, out, base)
 		elseif line:find('^>') then
 			local quote = {}
 			while lines[i] and lines[i]:find('^>') do
 				quote[#quote + 1] = lines[i]:match('^>%s?(.*)$')
 				i = i + 1
 			end
-			out[#out + 1] = '<blockquote><p>' .. M.inline(table.concat(quote, ' ')) .. '</p></blockquote>'
+			out[#out + 1] = '<blockquote><p>' .. M.inline(table.concat(quote, ' '), base) .. '</p></blockquote>'
 		else
 			local paragraph = { line }
 			i = i + 1
@@ -198,7 +216,7 @@ function M.render(source)
 				paragraph[#paragraph + 1] = lines[i]
 				i = i + 1
 			end
-			out[#out + 1] = '<p>' .. M.inline(table.concat(paragraph, ' ')) .. '</p>'
+			out[#out + 1] = '<p>' .. M.inline(table.concat(paragraph, ' '), base) .. '</p>'
 		end
 	end
 	return { title = title, html = table.concat(out, '\n'), sections = sections }

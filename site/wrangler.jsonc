@@ -3,11 +3,11 @@
 	"name": "workers-lua",
 	"main": "build/worker.js",
 	"compatibility_date": "2026-12-01",
-	"workers_dev": true,
+	"workers_dev": false,
 	"preview_urls": true,
 	"routes": [{ "pattern": "workers-lua.jross.dev", "custom_domain": true }],
 	"build": {
-		"command": "node scripts/copy-docs.ts && npx workers-lua build",
+		"command": "node scripts/copy-content.ts && npx workers-lua build",
 		"watch_dir": ["src", "../docs"]
 	},
 	"assets": {

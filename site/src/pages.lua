@@ -7,6 +7,7 @@ M.groups = {
 		pages = {
 			{ slug = 'getting-started', title = 'Getting started' },
 			{ slug = 'handlers', title = 'Handlers and exports' },
+			{ slug = 'bindings', title = 'Bindings' },
 			{ slug = 'types', title = 'Types' },
 			{ slug = 'testing', title = 'Testing' },
 		},
@@ -37,6 +38,7 @@ for _, group in ipairs(M.groups) do
 	for _, page in ipairs(group.pages) do
 		M.list[#M.list + 1] = page
 		page.index = #M.list
+		page.href = '/docs/' .. page.slug
 		M.bySlug[page.slug] = page
 	end
 end
