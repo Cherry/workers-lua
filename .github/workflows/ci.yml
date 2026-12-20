@@ -142,11 +142,8 @@ jobs:
         with:
           # semantic-release 26 requires Node 26.13+
           node-version: 26
-          cache: npm
-      - uses: actions/cache@v6.1.0
-        with:
-          path: .cache
-          key: wasm-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-wasm.ts') }}
+      # No caches here: what's published is built from downloads this job checked itself, not from what an earlier
+      # run (a pull request's included) left behind
       - run: npm ci
       # prepack builds lua.wasm and dist before semantic-release publishes
       - run: npx semantic-release
