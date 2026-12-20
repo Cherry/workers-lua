@@ -94,11 +94,13 @@ function compileAot(chunks: Map<string, Uint8Array>, options: AotOptions): { ker
 		runtime = linked.encode(slots, [{ name: AOT_SECTION, data: manifestData(manifest) }]);
 		validate(runtime, 'compiled functions');
 	}
-	return { kernels,
+	return {
+		kernels,
 		runtime,
 		infos: compiled.kernels.map(({ module: name, line, name: local }) => {
 			return { module: name, line, name: local };
-		}) };
+		}),
+	};
 }
 
 // Writes the file, or removes a stale one when there's nothing to write

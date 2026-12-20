@@ -127,7 +127,7 @@ async function latency(dir: string): Promise<Record<string, number>> {
 		if (!response.ok) {
 			throw new Error(`${endpoint.name}: ${await response.text()}`);
 		}
-		results[endpoint.name] = Math.min(...await response.json() as number[]);
+		results[endpoint.name] = Math.min(...(await response.json() as number[]));
 	}
 	await mf.dispose();
 	return results;

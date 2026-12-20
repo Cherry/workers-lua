@@ -2354,7 +2354,7 @@ export function compileKernels(chunks: Map<string, Proto>, module: Module, table
 			let reason: string | undefined;
 			if (spec.ret === 'top') {
 				reason = 'results of different types';
-			} else if ([...spec.analysis?.callees ?? []].some(callee => callee.failed)) {
+			} else if ([...(spec.analysis?.callees ?? [])].some(callee => callee.failed)) {
 				reason = 'calls a failed specialization';
 			} else if (spec.analysis) {
 				spec.shape = structure(spec.analysis.successors);

@@ -84,7 +84,7 @@ export function durableObjectClasses(config: WranglerConfig): string[] {
 			}
 		}
 		for (const migration of section.migrations ?? []) {
-			for (const name of [...migration.new_classes ?? [], ...migration.new_sqlite_classes ?? []]) {
+			for (const name of [...(migration.new_classes ?? []), ...(migration.new_sqlite_classes ?? [])]) {
 				classes.add(name);
 			}
 			for (const renamed of migration.renamed_classes ?? []) {
