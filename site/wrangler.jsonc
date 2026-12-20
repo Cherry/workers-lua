@@ -4,6 +4,7 @@
 	"main": "build/worker.js",
 	"compatibility_date": "2026-12-01",
 	"workers_dev": true,
+	"preview_urls": true,
 	"build": {
 		"command": "node scripts/copy-docs.ts && npx workers-lua build",
 		"watch_dir": ["src", "../docs"]
