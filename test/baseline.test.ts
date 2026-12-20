@@ -56,8 +56,8 @@ function load(modules: Map<string, Uint8Array>, result?: BuildResult): { vm: Lua
 }
 
 describe('compiled functions', () => {
-	it('give the interpreter\'s results for every operation, metamethod, call, yield and error', () => {
-		const result = build({ root: fixture, snapshot: false });
+	it('give the interpreter\'s results for every operation, metamethod, call, yield and error', async () => {
+		const result = await build({ root: fixture, snapshot: false });
 		expect(path.basename(result.wasmFile)).toBe('lua-core.wasm');
 		expect(path.dirname(result.wasmFile)).toBe(path.join(fixture, 'build'));
 		const modules = bytecode(result);
@@ -83,7 +83,7 @@ describe('compiled functions', () => {
 				end,
 			}
 		`);
-		const result = build({ root });
+		const result = await build({ root });
 		expect(result.snapshot).toBe(true);
 		expect(fs.readFileSync(result.outFile, 'utf8')).toContain('import wasm from "./lua-core.wasm";');
 		const worker = createWorker({
@@ -96,14 +96,14 @@ describe('compiled functions', () => {
 		expect(await response.text()).toBe('vk1:1,vk2:2,vk3:3,vk4:4,vk5:5');
 	}, 30000);
 
-	it('leave out main chunks and functions without loops', () => {
+	it('leave out main chunks and functions without loops', async () => {
 		const root = project(`
 			local t = {}
 			for i = 1, 3 do t[i] = i end
 			local function plain(s) return s .. '!' end
 			return { plain = plain, looped = function(s) for _ = 1, 2 do s = s .. '?' end return s end }
 		`);
-		const result = build({ root, snapshot: false });
+		const result = await build({ root, snapshot: false });
 		const { vm, main } = load(bytecode(result), result);
 		expect(main.plain?.('a')).toBe('a!');
 		expect(vm.compiledRuns()).toBe(0);

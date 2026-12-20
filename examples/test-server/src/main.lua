@@ -5,10 +5,6 @@ local Router = require('worker.router')
 
 local Response = worker.Response
 
--- workers-lua types the env from a wrangler config, which this project doesn't have, so the language server is told here
----@class Env
----@field GREETING string
-
 ---@class Counter: worker.DurableObject
 ---@field sql SqlStorage
 local Counter = worker.DurableObject()

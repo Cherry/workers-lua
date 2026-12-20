@@ -183,12 +183,16 @@ it('takes a test-only greeting', async () => {
 
 What differs from `createTestHarness` for a Lua Worker:
 
-- Tests run against the last build, whenever that was, so keep the build in the `test` script.
-- `cf build` bundles with the project's own `wrangler`, so it must be installed.
+- Tests run against the last build, whenever that was, so keep the build in the `test` script (or add `luaWorker()` from `workers-lua/vite` if Vite builds the project).
+- `cf build` delegates to Vite (when `@cloudflare/vite-plugin` is installed) or the project's own `wrangler`.
 - An error the handler raises reaches the test as a 500 response, not as a rejected `fetch`.
 - The Durable Object and Workflow helpers take the name the main module exports the class under, such as `getDurableObjectStorage('Counter', { name: 'visits' })`.
-- A class in the config's `exports` needs no binding. Lua reaches it through `ctx.exports.Counter`.
-- `workers-lua test` and `workers-lua types` read a wrangler config, not a `cloudflare.config.ts`. A project with only the latter has no Lua tests and no generated `Env` types.
+- A class in the config's `exports` needs no binding. Lua reaches it through `ctx.exports.Counter`, which `build/types/env.lua` types for LuaLS.
+- `workers-lua test` and `workers-lua types` also read `cloudflare.config.ts` directly (with `--mode <name>` if needed), so Lua tests and generated `Env`/`Exports` types work in `cf` projects too.
+
+With a cf config, `workers-lua test --mode staging` uses `.dev.vars.staging` in place of `.dev.vars` when present. If neither exists, it merges `.env`, `.env.local`, `.env.staging`, and `.env.staging.local` in that order. Later files override earlier values.
+
+For one D1 binding, the cf test runner applies SQL files from `migrations/` beside the config. If multiple databases need migrations, use a Wrangler config with a separate `migrations_dir` for each binding.
 
 ## Examples
 

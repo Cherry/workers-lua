@@ -1,8 +1,8 @@
-// Generates LuaLS definitions of a Worker's env from its wrangler config, as wrangler types does for TypeScript.
+// Generates LuaLS definitions of a Worker's env (and ctx.exports) from its wrangler config or cloudflare.config.ts.
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { findConfig, readConfig, sections } from './config.js';
+import { findConfig, loadConfig, sections } from './config.js';
 
 import type { BuildOptions } from './build.js';
 import type { Binding, WranglerConfig } from './config.js';
@@ -41,7 +41,13 @@ const SINGLES = {
 } as const;
 
 // Keys that hold no binding named by a binding field, or are handled separately above
-const NOT_BINDINGS = new Set(['vars', 'env', 'previews', 'federated_credentials']);
+const NOT_BINDINGS = new Set(['vars', 'env', 'previews', 'federated_credentials', 'exports', 'secrets']);
+
+const EXPORT_TYPES: Record<string, string> = {
+	'durable-object': 'DurableObjectNamespace',
+	'workflow': 'Workflow',
+	'worker': 'Fetcher',
+};
 
 const IDENTIFIER = /^[A-Z_]\w*$/i;
 // A string var is typed as its value, as wrangler types does, when it can be written as a LuaLS literal
@@ -121,6 +127,20 @@ function sectionBindings(section: WranglerConfig): [string, string][] {
 	for (const [name, value] of Object.entries(section.vars ?? {})) {
 		found.push([name, varType(value)]);
 	}
+	for (const name of section.secrets?.required ?? []) {
+		found.push([name, 'string']);
+	}
+	return found;
+}
+
+function sectionExports(section: WranglerConfig): [string, string][] {
+	const found: [string, string][] = [];
+	for (const [name, exported] of Object.entries(section.exports ?? {})) {
+		if (exported.type === 'durable-object' && exported.state && exported.state !== 'created' && exported.state !== 'expecting-transfer') {
+			continue;
+		}
+		found.push([name, (exported.type && EXPORT_TYPES[exported.type]) || 'JsObject']);
+	}
 	return found;
 }
 
@@ -136,7 +156,7 @@ export function secretNames(text: string): string[] {
 	return names;
 }
 
-/** A LuaLS definition file of the Env class: every binding of every environment, with the types of each. */
+/** A LuaLS definition file of the Env class (and Exports, when declared): every binding of every environment. */
 export function envTypes(config: WranglerConfig, secrets: string[] = [], source = 'the wrangler config'): string {
 	const types = new Map<string, Set<string>>();
 	const bindings = [...sections(config).flatMap(section => sectionBindings(section)), ...secrets.map(name => [name, 'string'] as const)];
@@ -154,6 +174,19 @@ export function envTypes(config: WranglerConfig, secrets: string[] = [], source 
 	for (const [name, set] of types.entries().toArray().toSorted(([left], [right]) => left.localeCompare(right))) {
 		const field = IDENTIFIER.test(name) ? name : `[${JSON.stringify(name)}]`;
 		lines.push(`---@field ${field} ${set.values().toArray().join('|')}`);
+	}
+	const exported = new Map<string, Set<string>>();
+	for (const [name, type] of sections(config).flatMap(section => sectionExports(section))) {
+		const set = exported.get(name) ?? new Set();
+		set.add(type);
+		exported.set(name, set);
+	}
+	if (exported.size > 0) {
+		lines.push('', '---@class Exports');
+		for (const [name, set] of exported.entries().toArray().toSorted(([left], [right]) => left.localeCompare(right))) {
+			const field = IDENTIFIER.test(name) ? name : `[${JSON.stringify(name)}]`;
+			lines.push(`---@field ${field} ${set.values().toArray().join('|')}`);
+		}
 	}
 	return `${lines.join('\n')}\n`;
 }
@@ -173,8 +206,9 @@ export function writeEnvTypes(root: string, outDir: string, config: WranglerConf
 }
 
 /** Writes the env's types without building, as the types command does. Returns the file written. */
-export function types(options: Pick<BuildOptions, 'root' | 'outDir' | 'config'> = {}): string {
+export async function types(options: Pick<BuildOptions, 'root' | 'outDir' | 'config' | 'mode'> = {}): Promise<string> {
 	const root = path.resolve(options.root ?? '.');
 	const configFile = findConfig(root, options.config);
-	return writeEnvTypes(root, path.resolve(root, options.outDir ?? 'build'), configFile ? readConfig(configFile) : {}, configFile);
+	const loaded = configFile ? await loadConfig(configFile, { root, mode: options.mode }) : undefined;
+	return writeEnvTypes(root, path.resolve(root, options.outDir ?? 'build'), loaded?.config ?? {}, configFile);
 }

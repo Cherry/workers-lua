@@ -1,20 +1,8 @@
 // Bundles the npm packages a Worker's Lua requires, to run a build in Miniflare, which loads modules without resolving packages.
-import { builtinModules, createRequire } from 'node:module';
+import { builtinModules } from 'node:module';
 import path from 'node:path';
 
-// The parts of esbuild used here, as it is wrangler's dependency and not this package's
-interface Resolved {
-	path: string;
-	namespace?: string;
-	external?: boolean;
-}
-interface PluginBuild {
-	onResolve(options: { filter: RegExp; }, callback: (args: { path: string; kind: string; }) => Resolved | undefined): void;
-	onLoad(options: { filter: RegExp; namespace: string; }, callback: (args: { path: string; }) => { contents: string; loader: 'js'; }): void;
-}
-interface Esbuild {
-	build(options: Record<string, unknown>): Promise<{ outputFiles: { text: string; }[]; }>;
-}
+import type { PluginBuild } from 'esbuild';
 
 const BUILTINS = new Set(builtinModules);
 const REQUIRED = 'workers-lua-required-builtin';
@@ -41,16 +29,14 @@ const nodeBuiltins = {
 };
 
 export interface BundleOptions {
-	/** The wrangler the project uses, whose esbuild does the bundling. */
-	wranglerFile: string;
 	/** The wrangler config's alias and define, which wrangler bundles with too. */
 	alias?: Record<string, string>;
 	define?: Record<string, string>;
 }
 
 /** The source of a build's packages module with its packages bundled in, resolved as wrangler dev resolves them. */
-export async function bundlePackages(packagesFile: string, options: BundleOptions): Promise<string> {
-	const esbuild = createRequire(options.wranglerFile)('esbuild') as Esbuild;
+export async function bundlePackages(packagesFile: string, options: BundleOptions = {}): Promise<string> {
+	const esbuild = await import('esbuild');
 	const result = await esbuild.build({
 		entryPoints: [packagesFile],
 		absWorkingDir: path.dirname(packagesFile),

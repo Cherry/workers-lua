@@ -32,6 +32,10 @@
 			"types": "./dist/runtime/index.d.ts",
 			"default": "./dist/runtime/index.js"
 		},
+		"./vite": {
+			"types": "./dist/vite.d.ts",
+			"default": "./dist/vite.js"
+		},
 		"./vitest": {
 			"types": "./dist/vitest.d.ts",
 			"default": "./dist/vitest.js"
@@ -69,11 +73,15 @@
 	},
 	"peerDependencies": {
 		"@cloudflare/vitest-plugin": "^1.11.0",
+		"cf": "^1.0.0",
 		"vitest": "^4.1.0 || ^5.0.0",
 		"wrangler": "^4.171.0"
 	},
 	"peerDependenciesMeta": {
 		"@cloudflare/vitest-plugin": {
+			"optional": true
+		},
+		"cf": {
 			"optional": true
 		},
 		"vitest": {
@@ -85,6 +93,7 @@
 	},
 	"devDependencies": {
 		"@cloudflare/test-server": "0.1.8",
+		"@cloudflare/vite-plugin": "2.0.3",
 		"@cloudflare/vitest-plugin": "1.11.3",
 		"@cloudflare/workers-types": "5.20261210.1",
 		"@johnnymorganz/stylua-bin": "2.6.0",
@@ -108,10 +117,13 @@
 		"tsdown": "0.23.10",
 		"typescript": "6.0.3",
 		"typescript-eslint": "8.75.0",
+		"vite": "8.4.2",
 		"vitest": "5.1.2",
 		"wrangler": "4.173.1"
 	},
 	"dependencies": {
+		"esbuild": "0.28.2",
+		"import-meta-resolve": "4.2.0",
 		"jsonc-parser": "3.3.1",
 		"smol-toml": "1.9.1"
 	}

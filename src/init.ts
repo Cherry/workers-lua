@@ -1,7 +1,12 @@
-// Scaffolds a Lua Worker: a wrangler config that builds with workers-lua, a main module with a test, and the Lua
-// language server settings that type it.
+// Scaffolds a Lua Worker: a wrangler config (or cloudflare.config.ts with --cf), a main module with a test, and the
+// Lua language server settings that type it.
 import fs from 'node:fs';
 import path from 'node:path';
+
+export interface InitOptions {
+	/** Scaffold a cloudflare.config.ts for the cf CLI instead of wrangler.jsonc. */
+	cf?: boolean;
+}
 
 const MAIN = `local worker = require('worker')
 local Router = require('worker.router')
@@ -56,17 +61,36 @@ function wranglerConfig(name: string): string {
 `;
 }
 
+function cloudflareConfig(name: string): string {
+	const date = new Date().toISOString().slice(0, 10);
+	return `import { defineConfig } from 'cf/config';
+
+export default defineConfig({
+\tworker: {
+\t\tname: ${JSON.stringify(name)},
+\t\tcompatibilityDate: '${date}',
+\t\tentrypoint: './build/worker.js',
+\t},
+});
+`;
+}
+
 /** Writes the starter files into dir, leaving any that exist alone. Returns the files it wrote. */
-export function init(dir = '.'): string[] {
+export function init(dir = '.', options: InitOptions = {}): string[] {
 	const root = path.resolve(dir);
 	const name = path.basename(root).toLowerCase().replaceAll(/[^\da-z-]+/g, '-') || 'lua-worker';
+	const configEntry: Record<string, string> = options.cf
+		? { 'cloudflare.config.ts': cloudflareConfig(name) }
+		: { 'wrangler.jsonc': wranglerConfig(name) };
 	const files: Record<string, string> = {
-		'wrangler.jsonc': wranglerConfig(name),
+		...configEntry,
 		'src/main.lua': MAIN,
 		'test/main.test.lua': TEST,
 		'.luarc.json': LUARC,
-		// wrangler dev reads secrets from either of .dev.vars and .env
-		'.gitignore': 'node_modules\nbuild\n.wrangler\n.dev.vars*\n.env*\n',
+		// wrangler dev and cf read secrets from .dev.vars and .env
+		'.gitignore': options.cf
+			? 'node_modules\nbuild\n.cloudflare\n.dev.vars*\n.env*\n'
+			: 'node_modules\nbuild\n.wrangler\n.dev.vars*\n.env*\n',
 	};
 	const written: string[] = [];
 	for (const [file, content] of Object.entries(files)) {

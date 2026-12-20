@@ -47,7 +47,7 @@ npx wrangler dev
 - `.luarc.json`, for types in your editor
 - `.gitignore`
 
-`wrangler dev` rebuilds as `src/` changes, and `wrangler deploy` builds before it uploads.
+`wrangler dev` rebuilds as `src/` changes, and `wrangler deploy` builds before it uploads. For the `cf` CLI (`cloudflare.config.ts`), use `npx workers-lua init --cf` and either `workers-lua/vite` with `@cloudflare/vite-plugin` or `workers-lua build --watch`.
 
 ## Documentation
 
