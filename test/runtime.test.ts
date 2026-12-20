@@ -436,6 +436,51 @@ describe('the router', () => {
 		expect(await get('/a/d', 'POST')).toBe('post');
 		expect(await get('/a/d', 'PUT')).toBe('any');
 	});
+
+	it('supports common HTTP verbs including HEAD and QUERY, plus custom verbs via on()', async () => {
+		const verbs = luaWorker(`local Router = require('worker.router')
+			local Response = require('worker').Response
+			return Router.new()
+				:head('/items', function() return Response.text('', { headers = { ['x-method'] = 'HEAD' } }) end)
+				:get('/items', function() return Response.text('list') end)
+				:put('/items/:id', function(_, route) return Response.text('put ' .. route.params.id) end)
+				:patch('/items/:id', function(_, route) return Response.text('patch ' .. route.params.id) end)
+				:delete('/items/:id', function(_, route) return Response.text('delete ' .. route.params.id) end)
+				:options('/items', function() return Response.new(nil, { status = 204 }) end)
+				:query('/items', function(request)
+					local body = request:json()
+					return Response.json({ matched = body.filter })
+				end)
+				:on('PURGE', '/cache/:key', function(_, route) return Response.text('purged ' .. route.params.key) end)`);
+
+		const send = (path: string, init?: RequestInit) => verbs.handlers.fetch(new Request(`http://localhost${path}`, init), {}, {});
+		const text = async (path: string, init?: RequestInit) => {
+			const response = await send(path, init);
+			return response.text();
+		};
+
+		const head = await send('/items', { method: 'HEAD' });
+		expect(head.status).toBe(200);
+		expect(head.headers.get('x-method')).toBe('HEAD');
+		expect(await text('/items')).toBe('list');
+		expect(await text('/items/42', { method: 'PUT' })).toBe('put 42');
+		expect(await text('/items/42', { method: 'PATCH' })).toBe('patch 42');
+		expect(await text('/items/42', { method: 'DELETE' })).toBe('delete 42');
+		const options = await send('/items', { method: 'OPTIONS' });
+		expect(options.status).toBe(204);
+
+		const query = await send('/items', {
+			method: 'QUERY',
+			body: JSON.stringify({ filter: 'active' }),
+			headers: { 'content-type': 'application/json' },
+		});
+		expect(query.status).toBe(200);
+		expect(await query.json()).toEqual({ matched: 'active' });
+
+		const purge = await send('/cache/home', { method: 'PURGE' });
+		expect(purge.status).toBe(200);
+		expect(await purge.text()).toBe('purged home');
+	});
 });
 
 describe('router middleware and queries', () => {

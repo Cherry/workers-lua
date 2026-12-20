@@ -40,6 +40,11 @@ function Router:get(pattern, handler) end
 ---@param pattern string
 ---@param handler worker.RouteHandler
 ---@return worker.Router
+function Router:head(pattern, handler) end
+
+---@param pattern string
+---@param handler worker.RouteHandler
+---@return worker.Router
 function Router:post(pattern, handler) end
 
 ---@param pattern string
@@ -61,6 +66,11 @@ function Router:delete(pattern, handler) end
 ---@param handler worker.RouteHandler
 ---@return worker.Router
 function Router:options(pattern, handler) end
+
+---@param pattern string
+---@param handler worker.RouteHandler
+---@return worker.Router
+function Router:query(pattern, handler) end
 
 ---A route for any method.
 ---@param pattern string

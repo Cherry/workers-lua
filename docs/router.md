@@ -16,7 +16,7 @@ router:get('/users/:id', function(request, route)
 	-- route.params.id, route.query (the query parameters), route.env, route.ctx,
 	-- route.path (the path) and route.url (a URL object)
 end)
-router:post('/users', handler)         -- also put, patch, delete, options and any
+router:post('/users', handler)         -- also head, put, patch, delete, options, query, any and on(method, ...)
 router:get('/static/*', handler)       -- route.params['*'] is the rest of the path
 router:notFound(handler)
 
@@ -26,7 +26,7 @@ return router                          -- or { fetch = router.fetch, ... }
 Routes are tried in the order you add them.
 
 - A path that matches a route, but only for another method, gets a 405.
-- `HEAD` requests use `GET` routes.
+- `HEAD` requests use `GET` routes unless a `HEAD` route matches first.
 - A path that matches nothing gets a 404, or your `notFound` handler.
 - In middleware, `next()` returns a Response even when the route returned a string, so middleware can always change its headers.
 

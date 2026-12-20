@@ -174,7 +174,7 @@ function Router:on(method, pattern, handler)
 	return self
 end
 
-for _, method in ipairs({ 'get', 'post', 'put', 'patch', 'delete', 'options' }) do
+for _, method in ipairs({ 'get', 'head', 'post', 'put', 'patch', 'delete', 'options', 'query' }) do
 	Router[method] = function(self, pattern, handler)
 		return self:on(method, pattern, handler)
 	end
