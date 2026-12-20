@@ -60,6 +60,7 @@ Benchmarked in workerd against the same Worker in Rust ([workers-rs](https://git
 npm install
 node --run build:wasm   # downloads Lua and wasi-sdk (checked against pinned SHA-256 digests) into .cache, and builds wasm/lua.wasm
 node --run test         # lint (ESLint, StyLua and a Lua linter; clang-format, strict warnings and clang-tidy on csrc/), type checks (TypeScript, and LuaLS on types/ and the examples), and tests in Node, workerd and wrangler
+node --run test:package # installs the packed package into a new project, then runs init, test and a dry-run deploy
 node bench/vm.ts        # times lua.wasm in Node: compiling, the first request, CPU-bound Lua and request overhead
 ```
 

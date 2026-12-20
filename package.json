@@ -58,7 +58,8 @@
 		"lint:fix": "eslint . --fix && node scripts/lint-lua.ts --fix && node scripts/lint-c.ts --fix",
 		"prepack": "node --run build:wasm && node --run build",
 		"test": "node --run lint && node --run check-types && node --run test:unit",
-		"test:unit": "node --run build && node --run check-types:lua && vitest run"
+		"test:unit": "node --run build && node --run check-types:lua && vitest run",
+		"test:package": "node scripts/test-package.ts"
 	},
 	"engines": {
 		"node": ">=24.10"

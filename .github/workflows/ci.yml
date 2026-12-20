@@ -53,6 +53,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7.2.0
         with:
+          # the oldest Node that package.json supports
           node-version: 24
           cache: npm
       # Lua and wasi-sdk, keyed on the script that pins their versions and checksums
@@ -91,11 +92,33 @@ jobs:
       - run: npm test
         working-directory: site
 
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: Package
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/cache@v6.1.0
+        with:
+          path: .cache
+          key: wasm-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-wasm.ts') }}
+      - run: npm ci
+      - run: node --run build:wasm
+      - run: node --run build
+      # installs the packed package into a new project, then runs init, test and a dry-run deploy
+      - run: node --run test:package
+
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     name: Release
-    needs: [lint, test]
+    needs: [lint, test, site, package]
     # Never on pull requests or forks, only pushes to main of this repo
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Cherry/workers-lua'
     environment: release
