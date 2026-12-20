@@ -542,8 +542,94 @@ function HTMLRewriter:onDocument(handlers) end
 ---@return Response
 function HTMLRewriter:transform(response) end
 
+---@alias TracingSpanStatusCode 'unset'|'ok'|'error'
+
+---@class TracingSpanStatus
+---@field code TracingSpanStatusCode
+---@field message? string
+
+---@class TracingSpanContext
+---@field traceId string
+---@field spanId string
+---@field traceFlags integer
+
+---@class TracingSpanLink
+---@field context TracingSpanContext
+---@field attributes? table<string, boolean|number|string>
+---@field droppedAttributesCount? integer
+
+---@alias TracingAttributeValue boolean|number|string|boolean[]|number[]|string[]
+
+---@class Span
+---@field isTraced boolean
+local Span = {}
+
+---@return TracingSpanContext
+function Span:spanContext() end
+
+---@param key string
+---@param value TracingAttributeValue
+---@return Span
+function Span:setAttribute(key, value) end
+
+---@param attributes table<string, TracingAttributeValue>
+---@return Span
+function Span:setAttributes(attributes) end
+
+---@param exception string|table|JsObject
+function Span:recordException(exception) end
+
+---@param name string
+---@return Span
+function Span:updateName(name) end
+
+---@param status TracingSpanStatus
+---@return Span
+function Span:setStatus(status) end
+
+---span.end in JavaScript, since end is a Lua keyword.
+function Span:end_() end
+
+---@param link TracingSpanLink
+---@return Span
+function Span:addLink(link) end
+
+---@param links TracingSpanLink[]
+---@return Span
+function Span:addLinks(links) end
+
+---@class Tracing
+---@field Span JsObject
+local Tracing = {}
+
+---@param name string
+---@param callback fun(span: Span, ...: any): any
+---@param ... any
+---@return any
+function Tracing:enterSpan(name, callback, ...) end
+
+---@param name string
+---@param callback fun(span: Span, ...: any): any
+---@param ... any
+---@return any
+function Tracing:startActiveSpan(name, callback, ...) end
+
+---@param name string
+---@return Span
+function Tracing:startSpan(name) end
+
+---@return Span?
+function Tracing:getActiveSpan() end
+
+---@param span Span
+---@param callback fun(...: any): any
+---@param ... any
+---@return any
+function Tracing:withActiveSpan(span, callback, ...) end
+
 ---@class ExecutionContext
 ---@field props table
+---@field tracing Tracing
 local ExecutionContext = {}
 
 ---Keeps the Worker running until the promise settles, after the response is sent. worker.spawn(fn) makes one.
@@ -1184,3 +1270,61 @@ function Pipeline:send(records) end
 
 ---@class ImagesBinding
 ---@field [string] any
+
+---@class OidcTokenBinding
+local OidcTokenBinding = {}
+
+---Returns a newly signed OIDC JWT for the binding's configured audience.
+---@return string
+function OidcTokenBinding:getToken() end
+
+---@class AwsCredentialBindingRequest
+---@field method string
+---@field protocol string
+---@field hostname string
+---@field port? integer
+---@field path string
+---@field query? table<string, string|string[]>
+---@field headers table<string, string>
+---@field body? string|JsObject|ReadableStream
+
+---@class AwsCredentialBindingResponse
+---@field statusCode integer
+---@field headers table<string, string>
+---@field body? ReadableStream
+
+---@class AwsCredentialBinding
+local AwsCredentialBinding = {}
+
+---@param input string|Request|URL
+---@param init? RequestInit
+---@return Response
+function AwsCredentialBinding:fetch(input, init) end
+
+---@param request AwsCredentialBindingRequest
+---@return { response: AwsCredentialBindingResponse }
+function AwsCredentialBinding:handle(request) end
+
+---@class GcpCredentialBinding
+local GcpCredentialBinding = {}
+
+---@param input string|Request|URL
+---@param init? RequestInit
+---@return Response
+function GcpCredentialBinding:fetch(input, init) end
+
+---@class AnthropicCredentialBinding
+local AnthropicCredentialBinding = {}
+
+---@param input string|Request|URL
+---@param init? RequestInit
+---@return Response
+function AnthropicCredentialBinding:fetch(input, init) end
+
+---@class OpenAiCredentialBinding
+local OpenAiCredentialBinding = {}
+
+---@param input string|Request|URL
+---@param init? RequestInit
+---@return Response
+function OpenAiCredentialBinding:fetch(input, init) end

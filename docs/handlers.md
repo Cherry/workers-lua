@@ -17,6 +17,30 @@ return {
 
 `request`, `env`, `ctx` and the other arguments are the real JavaScript objects, not copies. [JavaScript values](js-values.md) covers how to use them from Lua.
 
+## Tracing
+
+Custom spans are on `ctx.tracing` (or `require('cloudflare:workers').tracing`). Active spans stay active across yields, and `span:end_()` calls JavaScript's `span.end()` since `end` is a Lua keyword:
+
+```lua
+local other = ctx.tracing:startSpan('linked-work')
+local linked = other:spanContext()
+other:end_()
+
+local result = ctx.tracing:startActiveSpan('load-order', function(span)
+	span:setAttributes({ ['order.id'] = id })
+	span:addLink({ context = linked })
+	local order = env.DB:prepare('SELECT * FROM orders WHERE id = ?'):bind(id):first()
+	if not order then
+		span:setStatus({ code = 'error', message = 'order not found' })
+		return nil
+	end
+	span:setStatus({ code = 'ok' })
+	return order
+end)
+```
+
+`enterSpan`, `withActiveSpan`, `getActiveSpan`, `addLinks`, `updateName` and `recordException` work the same way.
+
 ## Exports
 
 The table your main module returns is the Worker's exports. The build loads the module to see what's in it:
