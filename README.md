@@ -50,14 +50,14 @@ npx wrangler dev
 
 ## Documentation
 
-The docs are in [docs/](docs):
+The docs are at [workers-lua.jross.dev](https://workers-lua.jross.dev/docs), built from the Markdown in [docs/](docs):
 
-- [Getting started](docs/getting-started.md), with a list of [examples](examples)
-- [Handlers and exports](docs/handlers.md): fetch and the other handlers, Durable Objects, RPC, entrypoints and Workflows
-- [Types](docs/types.md) for the Lua language server
-- [Testing](docs/testing.md) with `*.test.lua`, the Workers Vitest integration or a test server (`createTestHarness` or `@cloudflare/test-server`)
-- [JavaScript values](docs/js-values.md), [the worker module](docs/worker-module.md), [the router](docs/router.md) and [errors](docs/errors.md)
-- [How it works](docs/how-it-works.md), [performance](docs/performance.md) and [limitations](docs/limitations.md)
+- [Getting started](https://workers-lua.jross.dev/docs/getting-started), with a list of [examples](examples)
+- [Handlers and exports](https://workers-lua.jross.dev/docs/handlers): fetch and the other handlers, Durable Objects, RPC, entrypoints and Workflows
+- [Types](https://workers-lua.jross.dev/docs/types) for the Lua language server
+- [Testing](https://workers-lua.jross.dev/docs/testing) with `*.test.lua`, the Workers Vitest integration or a test server (`createTestHarness` or `@cloudflare/test-server`)
+- [JavaScript values](https://workers-lua.jross.dev/docs/js-values), [the worker module](https://workers-lua.jross.dev/docs/worker-module), [the router](https://workers-lua.jross.dev/docs/router) and [errors](https://workers-lua.jross.dev/docs/errors)
+- [How it works](https://workers-lua.jross.dev/docs/how-it-works), [performance](https://workers-lua.jross.dev/docs/performance) and [limitations](https://workers-lua.jross.dev/docs/limitations)
 
 ## Performance
 
@@ -67,7 +67,7 @@ Benchmarked in workerd against the same Worker in Rust ([workers-rs](https://git
 - Numeric functions compile ahead of time to WebAssembly and run as fast as Rust.
 - The upload is the largest of the four, at 150 KiB gzipped.
 
-[docs/performance.md](docs/performance.md) has the numbers.
+[Performance](https://workers-lua.jross.dev/docs/performance) has the numbers.
 
 ## Development
 

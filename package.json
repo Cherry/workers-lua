@@ -12,7 +12,7 @@
 		"wasm",
 		"wrangler"
 	],
-	"homepage": "https://github.com/Cherry/workers-lua#readme",
+	"homepage": "https://workers-lua.jross.dev",
 	"bugs": {
 		"url": "https://github.com/Cherry/workers-lua/issues"
 	},
