@@ -18,6 +18,13 @@
 #define lua_tmpnam(b, e) ((void)(b), (e) = 1)
 #define tmpfile() NULL
 
+/*
+** Lua seeds its string hashes and math.random from the time and a stack address, which is the same in every wasm
+** instance: the seed is the host's randomness instead (bridge.c), so table keys can't be chosen to collide
+*/
+unsigned int wl_makeseed(void);
+#define luai_makeseed wl_makeseed
+
 /* wasi-libc's locales all use '.' and compare strings bytewise, so Lua needn't ask them */
 #define lua_getlocaledecpoint() '.'
 #define l_strcoll strcmp

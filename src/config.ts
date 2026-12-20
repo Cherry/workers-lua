@@ -19,7 +19,7 @@ export interface WranglerConfig {
 	migrations?: {
 		new_classes?: string[];
 		new_sqlite_classes?: string[];
-		renamed_classes?: { to?: string; }[];
+		renamed_classes?: { from?: string; to?: string; }[];
 		deleted_classes?: string[];
 	}[];
 	vars?: Record<string, unknown>;
@@ -76,29 +76,36 @@ function sorted(names: Iterable<string>): string[] {
 /** The Durable Object classes a wrangler config expects this Worker to export. */
 export function durableObjectClasses(config: WranglerConfig): string[] {
 	const classes = new Set<string>();
-	const deleted = new Set<string>();
 	for (const section of sections(config)) {
+		const current = new Set<string>();
 		for (const binding of section.durable_objects?.bindings ?? []) {
 			// a binding with script_name is to another Worker's class
 			if (binding.class_name && !binding.script_name) {
-				classes.add(binding.class_name);
+				current.add(binding.class_name);
 			}
 		}
+		// in order, as a later migration may rename or delete a class an earlier one made, or make a deleted one again
 		for (const migration of section.migrations ?? []) {
 			for (const name of [...(migration.new_classes ?? []), ...(migration.new_sqlite_classes ?? [])]) {
-				classes.add(name);
+				current.add(name);
 			}
 			for (const renamed of migration.renamed_classes ?? []) {
+				if (renamed.from) {
+					current.delete(renamed.from);
+				}
 				if (renamed.to) {
-					classes.add(renamed.to);
+					current.add(renamed.to);
 				}
 			}
 			for (const name of migration.deleted_classes ?? []) {
-				deleted.add(name);
+				current.delete(name);
 			}
 		}
+		for (const name of current) {
+			classes.add(name);
+		}
 	}
-	return sorted([...classes].filter(name => !deleted.has(name)));
+	return sorted(classes);
 }
 
 /** The Workflow classes a wrangler config expects this Worker to export. */

@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <wasi/api.h>
 
 #include "lauxlib.h"
 #include "lua.h"
@@ -975,13 +977,27 @@ static int core_spawn(lua_State *L) {
 	return 1;
 }
 
-static int core_gc(lua_State *L) {
-	JsRef *ref = lua_touserdata(L, 1);
-	released[releasedcount++] = ref->id;
-	if (releasedcount == RELEASE_BATCH) {
+static void flushreleased(void) {
+	if (releasedcount > 0) {
 		js_release(released, releasedcount);
 		releasedcount = 0;
 	}
+}
+
+/* Lets go of the host's object, leaving a reference that reads as undefined; id 0 is one already let go */
+static void releaseref(JsRef *ref) {
+	if (ref->id == 0) {
+		return;
+	}
+	released[releasedcount++] = ref->id;
+	ref->id = 0;
+	if (releasedcount == RELEASE_BATCH) {
+		flushreleased();
+	}
+}
+
+static int core_gc(lua_State *L) {
+	releaseref(lua_touserdata(L, 1));
 	return 0;
 }
 
@@ -1217,6 +1233,16 @@ EXPORT(wl_free) void wl_free(void *ptr) {
 	free(ptr);
 }
 
+/* luai_makeseed (wasi_config.h): what seeds a new state's string hashes and math.random */
+unsigned int wl_makeseed(void) {
+	unsigned int seed;
+	if (__wasi_random_get((uint8_t *)&seed, sizeof seed) != __WASI_ERRNO_SUCCESS) {
+		/* as Lua seeds itself */
+		seed = (unsigned int)time(NULL);
+	}
+	return seed;
+}
+
 EXPORT(wl_init) void wl_init(void) {
 	mainL = luaL_newstate();
 	luaL_openlibs(mainL);
@@ -1326,9 +1352,13 @@ static void endthread(int32_t tid, lua_State *T, int finished) {
 	if (finished && pooled < THREAD_POOL) {
 		lua_settop(T, 0);
 		pool[pooled++] = tid;
-	} else {
-		luaL_unref(mainL, LUA_REGISTRYINDEX, tid);
+		return;
 	}
+	if (!finished) {
+		/* an error leaves the thread's stack as it was, so its <close> variables are still to close */
+		lua_closethread(T, mainL);
+	}
+	luaL_unref(mainL, LUA_REGISTRYINDEX, tid);
 }
 
 /*
@@ -1343,6 +1373,10 @@ EXPORT(wl_thread_resume) int32_t wl_thread_resume(int32_t tid, int32_t nargs, in
 	resumes++;
 	int32_t result = threadresume(tid, nargs, inl);
 	resumes--;
+	if (resumes == 0) {
+		/* a batch that isn't full would keep the host's objects alive until Lua collects enough more to fill it */
+		flushreleased();
+	}
 	return result;
 }
 
@@ -1394,13 +1428,24 @@ static int32_t threadresume(int32_t tid, int32_t nargs, int32_t inl) {
 	int nres;
 	int status = lua_resume(T, mainL, nargs, &nres);
 	if (status == LUA_YIELD) {
-		if (nres == 2 && lua_touserdata(T, -2) == &AWAIT) {
-			tojs(T, -1, 0);
+		if (nres == 3 && lua_touserdata(T, -3) == &AWAIT) {
+			tojs(T, -2, 0);
+			JsRef *promise = testref(T, -2);
+			if (promise && lua_toboolean(T, -1)) {
+				/*
+				** Only the call that waits held this promise, so the host's wait becomes all that keeps it: when nothing
+				** can settle it any more (its request was cancelled), the host's collector finds the wait and drops the
+				** thread, which a reference held here would keep for good
+				*/
+				releaseref(promise);
+			}
 			lua_pop(T, nres);
 			return -1;
 		}
+		/* above its frames, as pusherror() leaves a failed thread's error */
+		js_push_string("", 0);
 		js_push_string("attempt to yield from outside a coroutine", 41);
-		luaL_unref(mainL, LUA_REGISTRYINDEX, tid);
+		endthread(tid, T, 0);
 		return -2;
 	}
 
@@ -1431,6 +1476,18 @@ static int32_t threadresume(int32_t tid, int32_t nargs, int32_t inl) {
 	}
 	endthread(tid, T, status == LUA_OK);
 	return result;
+}
+
+/*
+** Ends a thread waiting on a promise that nothing can settle any more, closing its <close> variables. Counted as a
+** resume, as what they run may call the host and be called back.
+*/
+EXPORT(wl_thread_drop) void wl_thread_drop(int32_t tid) {
+	enc.len = 0;
+	resumes++;
+	endthread(tid, getthread(tid), 0);
+	resumes--;
+	flushreleased();
 }
 
 /* Releases a Lua function the host no longer holds */

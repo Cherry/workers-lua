@@ -65,6 +65,11 @@ local function invoke(object, method, ...)
 	return result
 end
 
+-- Whether a function is one other Workers can call by RPC: a name starting with _ keeps it to its own module
+local function public(name)
+	return type(name) == 'string' and name:sub(1, 1) ~= '_'
+end
+
 -- The methods a class's instances have, through its __index chain, for the JavaScript class to define
 local function methods(class)
 	local names = js.array()
@@ -75,7 +80,7 @@ local function methods(class)
 			break
 		end
 		for key, value in pairs(current) do
-			if type(key) == 'string' and type(value) == 'function' and not seen[key] and key:sub(1, 2) ~= '__' then
+			if public(key) and type(value) == 'function' and not seen[key] then
 				seen[key] = true
 				names[#names + 1] = key
 			end
@@ -108,8 +113,11 @@ function events.describe(main, imports)
 	local description = { handlers = js.array(), methods = js.array(), classes = {} }
 	for name, value in pairs(exports) do
 		if type(name) == 'string' and type(value) == 'function' then
-			local list = HANDLERS[name] and description.handlers or description.methods
-			list[#list + 1] = name
+			if HANDLERS[name] then
+				description.handlers[#description.handlers + 1] = name
+			elseif public(name) then
+				description.methods[#description.methods + 1] = name
+			end
 		elseif type(name) == 'string' and type(value) == 'table' then
 			description.classes[name] = { kind = rawget(value, '__kind') or js.null, methods = methods(value) }
 		end

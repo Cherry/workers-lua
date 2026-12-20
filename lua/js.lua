@@ -13,7 +13,8 @@ local isyieldable = coroutine.isyieldable
 local js = {}
 
 -- Waits for a promise and returns its value, or raises what it rejected with. Other values are returned as they are.
-local function await(value)
+-- owned says nothing else holds the promise, so the bridge lets go of it for the wait: see wl_thread_resume.
+local function await(value, owned)
 	if not isthenable(value) then
 		return value
 	end
@@ -23,16 +24,17 @@ local function await(value)
 			2
 		)
 	end
-	local ok, result = yield(AWAIT, value)
+	local ok, result = yield(AWAIT, value, owned == true)
 	if not ok then
 		error(result, 0)
 	end
 	return result
 end
 
+-- A call's result, waited on when it's a promise: one only this call has seen
 local function settle(result, pending)
 	if pending then
-		return await(result)
+		return await(result, true)
 	end
 	return result
 end
@@ -59,8 +61,8 @@ end
 -- that runs its own coroutines keeps working: resume passes the wait up, and hands the result back down.
 local function relay(co, ok, first, ...)
 	if ok and first == AWAIT and status(co) == 'suspended' then
-		local promise = ...
-		return relay(co, resume(co, pcall(await, promise)))
+		local promise, owned = ...
+		return relay(co, resume(co, pcall(await, promise, owned)))
 	end
 	return ok, first, ...
 end

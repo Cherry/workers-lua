@@ -1,4 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+
+import {
+	describe,
+	expect,
+	it,
+	vi,
+} from 'vitest';
 
 import { luaWorker, run } from './helpers.js';
 
@@ -129,5 +137,203 @@ describe('tables as JavaScript objects', () => {
 			for i = 1, 100 do big['k' .. i] = i end
 			big = js.tojs(big)
 			return tostring(small.polluted) .. ' ' .. tostring(big.polluted) .. ' ' .. g.JSON:stringify(small)`)).toBe('nil nil {"__proto__":{"polluted":true}}');
+	});
+});
+
+describe('cleaning up after a call', () => {
+	it('closes a handler\'s <close> variables when an error ends it, and when it yields outside a coroutine', async () => {
+		const closed: string[] = [];
+		const worker = luaWorker(`return { fetch = function(request, env)
+				local fail = request.headers:get('fail')
+				local held <close> = setmetatable({}, { __close = function() env.closed(fail) end })
+				if fail == 'yield' then
+					coroutine.yield()
+				end
+				error('failed')
+			end }`);
+		const env = {
+			closed: (name: string) => {
+				closed.push(name);
+			},
+		};
+		for (const fail of ['error', 'yield']) {
+			const request = new Request('http://localhost/', { headers: { fail } });
+			await expect(worker.handlers.fetch(request, env, {})).rejects.toThrow();
+		}
+		expect(closed).toEqual(['error', 'yield']);
+	});
+});
+
+describe('a call whose wait can never finish', () => {
+	setFlagsFromString('--expose-gc');
+	const collect: () => void = runInNewContext('gc');
+
+	const worker = luaWorker(`local worker = require('worker')
+		return { fetch = function(request, env)
+			local how = request.headers:get('wait')
+			if how == 'collect' then
+				collectgarbage()
+				return 'collected'
+			end
+			local guard <close> = setmetatable({}, { __close = function() env.closed(how) end })
+			if how == 'sleep' then
+				worker.sleep(60000)
+			else
+				return 'got ' .. env[how]()
+			end
+		end }`);
+
+	function fetch(wait: string, env: object): Promise<Response> {
+		return worker.handlers.fetch(new Request('http://localhost/', { headers: { wait } }), env, {});
+	}
+
+	// Lua's collector lets go of the JavaScript values its garbage held, then JavaScript's finds what that leaves
+	async function collectGarbage(): Promise<void> {
+		for (let i = 0; i < 5; i++) {
+			await fetch('collect', {});
+			collect();
+			await new Promise((resolve) => {
+				setImmediate(resolve);
+			});
+		}
+	}
+
+	it('ends the call and closes its variables once nothing can settle the promise, as after a cancelled request', async () => {
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			const closed: string[] = [];
+			const env = {
+				closed: (how: string) => {
+					closed.push(how);
+				},
+				never: () => new Promise(() => {}),
+			};
+			fetch('never', env).catch(() => {});
+			fetch('sleep', env).catch(() => {});
+			await collectGarbage();
+			// the timer can still end the sleep
+			expect(closed).toEqual(['never']);
+			vi.clearAllTimers();
+			await collectGarbage();
+			expect(closed).toEqual(['never', 'sleep']);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('goes on waiting for a promise that something can still settle', async () => {
+		const closed: string[] = [];
+		const later = Promise.withResolvers<string>();
+		const env = {
+			closed: (how: string) => {
+				closed.push(how);
+			},
+			later: () => later.promise,
+		};
+		const response = fetch('later', env);
+		await collectGarbage();
+		expect(closed).toEqual([]);
+		later.resolve('there');
+		const answered = await response;
+		expect(await answered.text()).toBe('got there');
+		expect(closed).toEqual(['later']);
+	});
+});
+
+describe('garbage collected during a call into JavaScript', () => {
+	// A collector that takes a step at every allocation runs __gc metamethods inside the ones the bridge makes mid-conversion
+	const churn = `${js}
+		collectgarbage('incremental')
+		collectgarbage('param', 'pause', 0)
+		collectgarbage('param', 'stepsize', 0)
+		local function litter(use)
+			for _ = 1, 4 do
+				setmetatable({}, { __gc = use })
+			end
+		end`;
+
+	it('gives Lua the long string or bytes it asked for, not one a __gc metamethod read meanwhile', async () => {
+		const worker = luaWorker(`${churn}
+			return { fetch = function(request, env)
+				local wrong = 0
+				for i = 1, 300 do
+					litter(function() return #env.other, #js.frombytes(env.otherBytes) end)
+					if env.text ~= env.expected or js.frombytes(env.bytes) ~= env.expected then
+						wrong = wrong + 1
+					end
+				end
+				return tostring(wrong)
+			end }`);
+		const expected = 'e'.repeat(5000);
+		const env = { expected, text: expected, bytes: new TextEncoder().encode(expected), other: 'o'.repeat(7000), otherBytes: new Uint8Array(9000) };
+		expect(await fetchText(worker, env)).toBe('0');
+	});
+
+	it('converts a large array to the table it asked for, not one a __gc metamethod converted meanwhile', async () => {
+		const worker = luaWorker(`${churn}
+			return { fetch = function(request, env)
+				local wrong = 0
+				for i = 1, 300 do
+					litter(function() return js.tolua(env.other) end)
+					local list = js.tolua(env.list)
+					if #list ~= 400 or list[1] ~= 'item 1' or list[400] ~= 'item 400' then
+						wrong = wrong + 1
+					end
+				end
+				return tostring(wrong)
+			end }`);
+		const env = { list: Array.from({ length: 400 }, (_, i) => `item ${i + 1}`), other: Array.from({ length: 900 }, () => 'other') };
+		expect(await fetchText(worker, env)).toBe('0');
+	});
+});
+
+describe('a VM that crashed', () => {
+	class Base {
+		constructor(readonly ctx: unknown, readonly env: unknown) {}
+	}
+
+	function state(name: string): unknown {
+		return { name, blockConcurrencyWhile: async (callback: () => Promise<unknown>) => callback() };
+	}
+
+	it('makes each Durable Object\'s Lua instance again in the VM that replaces it, never reaching another object\'s', async () => {
+		const worker = luaWorker(String.raw`local worker = require('worker')
+			local Counter = worker.DurableObject()
+			function Counter.new(ctx)
+				return setmetatable({ name = ctx.name, count = 0 }, Counter)
+			end
+			function Counter:bump()
+				self.count = self.count + 1
+				return self.name .. ' ' .. self.count
+			end
+			function Counter:crash()
+				-- straight to the host, where print() would catch what console.log throws
+				io.stderr:write('to a console that throws\n')
+			end
+			return { Counter = Counter }`);
+		interface Counter {
+			bump(): Promise<string>;
+			crash(): Promise<void>;
+		}
+		const Counter = worker.durableObject('Counter', Base as never, ['bump', 'crash']) as unknown as new (ctx: unknown, env: unknown) => Counter;
+		const first = new Counter(state('first'), {});
+		const second = new Counter(state('second'), {});
+		expect(await first.bump()).toBe('first 1');
+		expect(await second.bump()).toBe('second 1');
+		expect(await second.bump()).toBe('second 2');
+
+		// an exception thrown through wasm leaves the VM's state unknown, so it runs nothing more
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {
+			throw new Error('no console');
+		});
+		await expect(first.crash()).rejects.toThrow('no console');
+		log.mockRestore();
+
+		// the new VM numbers its objects from the start, so the third has the id the first had
+		const third = new Counter(state('third'), {});
+		expect(await third.bump()).toBe('third 1');
+		expect(await second.bump()).toBe('second 1');
+		expect(await first.bump()).toBe('first 1');
+		expect(await third.bump()).toBe('third 2');
 	});
 });

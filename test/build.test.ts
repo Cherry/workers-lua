@@ -43,6 +43,17 @@ describe('durableObjectClasses', () => {
 			env: { staging: { durable_objects: { bindings: [{ class_name: 'Staging' }] } } },
 		})).toEqual(['Counter', 'Lobby', 'Room', 'Staging']);
 	});
+
+	it('follows migrations in order: a renamed class goes by its new name, and a deleted one can be made again', () => {
+		expect(durableObjectClasses({
+			durable_objects: { bindings: [{ class_name: 'Lobby' }] },
+			migrations: [
+				{ new_sqlite_classes: ['Room', 'Cache'] },
+				{ renamed_classes: [{ from: 'Room', to: 'Lobby' }], deleted_classes: ['Cache'] },
+				{ new_sqlite_classes: ['Cache'] },
+			],
+		})).toEqual(['Cache', 'Lobby']);
+	});
 });
 
 describe('build', () => {
@@ -88,18 +99,19 @@ describe('build', () => {
 		expect(() => build({ root })).toThrow('The wrangler config uses the class \'Counter\', which the main module doesn\'t export');
 	});
 
-	it('exports marked classes with their methods, and the default entrypoint\'s RPC methods', () => {
+	it('exports marked classes with their methods, and the default entrypoint\'s RPC methods, but none named with a leading _', () => {
 		const root = project({
 			'src/main.lua': [
 				'local worker = require(\'worker\')',
 				'local Counter = worker.DurableObject()',
 				'function Counter:fetch() end',
 				'function Counter:increment() end',
+				'function Counter:_load() end',
 				'local Api = worker.WorkerEntrypoint()',
 				'function Api:add(a, b) return a + b end',
 				'local Flow = {}',
 				'function Flow:run() end',
-				'return { fetch = function() end, Counter = Counter, Api = Api, Flow = Flow, ping = function() end }',
+				'return { fetch = function() end, Counter = Counter, Api = Api, Flow = Flow, ping = function() end, _reset = function() end }',
 			].join('\n'),
 			'wrangler.jsonc': '{ "workflows": [{ "name": "f", "binding": "F", "class_name": "Flow" }] }',
 		});

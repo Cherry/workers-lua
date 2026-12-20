@@ -103,17 +103,28 @@ export function snapshotRuntime(wasm: WebAssembly.Module, modules: Record<string
 	return vm.snapshot();
 }
 
+/** A VM with the main module loaded, or loading while ready is pending. */
+interface Running {
+	vm: LuaVM;
+	dispatch: Dispatch;
+	ready?: Promise<unknown>;
+}
+
+/** A Durable Object's Lua instance: its id in the VM that made it, which means nothing to a VM that replaces that one. */
+interface LuaObject {
+	vm: LuaVM;
+	id: Promise<unknown>;
+}
+
 export function createWorker(options: WorkerOptions): LuaWorker {
-	let dispatch: Dispatch | undefined;
-	let ready: Promise<unknown> | undefined;
-	let current: LuaVM | undefined;
+	let running: Running | undefined;
 
 	// Starts Lua with the first request (starting it as the module loads measured slower in workerd), and again after a crash
-	function boot(): Dispatch {
-		if (dispatch && !current?.broken) {
-			return dispatch;
+	function boot(): Running {
+		if (running && !running.vm.broken) {
+			return running;
 		}
-		ready = undefined;
+		running = undefined;
 		const vm = new LuaVM(options.wasm, { snapshot: options.snapshot, kernels: options.kernels });
 		for (const [name, module] of Object.entries(options.modules ?? {})) {
 			if (module instanceof Uint8Array || typeof module === 'string') {
@@ -122,29 +133,34 @@ export function createWorker(options: WorkerOptions): LuaWorker {
 				vm.preload(name, module.source, module.path ? `@${module.path}` : `=${name}`);
 			}
 		}
-		current = vm;
-		const run = loadRuntime(vm);
+		const booted: Running = { vm, dispatch: loadRuntime(vm) };
 		vm.live();
-		const init = run('init', options.main, options.imports);
+		const init = booted.dispatch('init', options.main, options.imports);
 		if (init instanceof Promise) {
 			// a main module that failed while waiting is loaded again by the next request
-			ready = init.catch((error: unknown) => {
-				dispatch = undefined;
-				ready = undefined;
+			booted.ready = init.catch((error: unknown) => {
+				if (running === booted) {
+					running = undefined;
+				}
 				throw error;
 			});
 		}
-		dispatch = run;
-		return run;
+		running = booted;
+		return booted;
+	}
+
+	// Whether a VM is the one running: ids and state from a VM that crashed or failed to load are gone with it
+	function current(vm: LuaVM): boolean {
+		return running?.vm === vm && !vm.broken;
 	}
 
 	// Lua's result, or a promise of it when Lua waited: no promise for a call that didn't, which saves microtask turns
 	function run(event: string, ...args: unknown[]): unknown {
-		const fn = boot();
+		const { dispatch, ready } = boot();
 		if (ready) {
-			return ready.then(() => fn(event, ...args));
+			return ready.then(() => dispatch(event, ...args));
 		}
-		return fn(event, ...args);
+		return dispatch(event, ...args);
 	}
 
 	function handle(name: string, event: unknown, env: unknown, ctx: unknown): Promise<unknown> {
@@ -172,23 +188,44 @@ export function createWorker(options: WorkerOptions): LuaWorker {
 		return LuaEntrypoint;
 	}
 
-	const released = finalizationRegistry<Promise<unknown>>((id) => {
-		id.then(value => run('release', value)).catch(ignoreRejection);
+	const released = finalizationRegistry<LuaObject>(({ vm, id }) => {
+		id.then((value) => {
+			// in another VM the id would be another object's
+			if (current(vm)) {
+				run('release', value);
+			}
+		}).catch(ignoreRejection);
 	});
-	const objectIds = new WeakMap<object, Promise<unknown>>();
+	const luaObjects = new WeakMap<object, LuaObject>();
+
+	// The id of an instance's Lua object, which is made again (as after an eviction) once its VM has been replaced: the
+	// same id in the new VM would be whichever object was made there first.
+	async function luaObject(name: string, instance: Instance): Promise<unknown> {
+		const known = luaObjects.get(instance);
+		if (known && current(known.vm)) {
+			return known.id;
+		}
+		const { vm } = boot();
+		const made: LuaObject = { vm, id: settle(() => run('construct', name, instance.ctx, instance.env)) };
+		luaObjects.set(instance, made);
+		released.register(instance, made);
+		return made.id;
+	}
 
 	function durableObject(name: string, Base: BaseClass, methods: readonly string[] = DURABLE_OBJECT_EVENTS): BaseClass {
-		class LuaDurableObject extends Base {
+		class LuaDurableObject extends Base implements Instance {
+			// set by the base class
+			declare ctx: unknown;
+			declare env: unknown;
+
 			constructor(ctx: DurableObjectState, env: never) {
 				super(ctx as never, env);
-				const id = settle(() => run('construct', name, ctx, env));
-				objectIds.set(this, id);
+				const id = luaObject(name, this);
 				// no events reach the object until its Lua constructor has finished
 				ctx.blockConcurrencyWhile(() => id).catch(ignoreRejection);
-				released.register(this, id);
 			}
 		}
-		defineMethods(LuaDurableObject, methods, async (instance, method, args) => run('invoke', await objectIds.get(instance), method, ...args));
+		defineMethods(LuaDurableObject, methods, async (instance, method, args) => run('invoke', await luaObject(name, instance), method, ...args));
 		return LuaDurableObject;
 	}
 

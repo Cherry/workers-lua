@@ -24,6 +24,7 @@ type Exports = {
 	wl_scrub(): void;
 	wl_thread_started(): number;
 	wl_thread_resume(tid: number, nargs: number, inline: number): number;
+	wl_thread_drop(tid: number): void;
 	wl_unref(ref: number): void;
 	wl_scratch(): number;
 	wl_reseed(n1: number, n2: number): void;
@@ -109,7 +110,6 @@ function same(left: unknown, right: unknown): boolean {
 
 // The size of the bridge's scratch buffer (SCRATCH_SIZE in csrc/bridge.c), and the longest string sure to fit as UTF-8
 const SCRATCH_SIZE = 1024;
-const EMPTY_BYTES = new Uint8Array(0);
 const SCRATCH_CHARS = Math.floor(SCRATCH_SIZE / 3);
 // Strings up to this many bytes are decoded by hand, which beats TextDecoder's call overhead for ASCII
 const SHORT_STRING = 32;
@@ -205,9 +205,9 @@ function isPlainObject(value: unknown): boolean {
  * A FinalizationRegistry, which workerd has from compatibility date 2025-05-05 (or with enable_weak_ref): before that,
  * what it would release is kept for the isolate's life.
  */
-export function finalizationRegistry<T>(cleanup: (held: T) => void): Pick<FinalizationRegistry<T>, 'register'> {
+export function finalizationRegistry<T>(cleanup: (held: T) => void): Pick<FinalizationRegistry<T>, 'register' | 'unregister'> {
 	if (typeof FinalizationRegistry === 'undefined') {
-		return { register() {} };
+		return { register() {}, unregister: () => false };
 	}
 	return new FinalizationRegistry(cleanup);
 }
@@ -237,9 +237,6 @@ export class LuaVM {
 	// host values Lua holds, by id, and ids Lua released for reuse: an array, as a Map churning ids was most of a call
 	readonly #refs: unknown[] = [undefined];
 	readonly #freeRefs: number[] = [];
-	#stash: Uint8Array | undefined;
-	// an encoded value too big for the scratch buffer, until Lua takes it
-	#encoded: Uint8Array = EMPTY_BYTES;
 	readonly #codecHost: CodecHost = {
 		string: (bytes, start, length) => this.#decodeBytes(bytes, start, length),
 		ref: id => this.#refs[id],
@@ -277,6 +274,18 @@ export class LuaVM {
 	});
 
 	readonly #unrefs: number[] = [];
+	// Calls whose wait was collected: nothing can settle what the thread waits on (its request was cancelled, say), so
+	// the thread is ended, closing its <close> variables, rather than kept for the isolate's life
+	readonly #abandoned = finalizationRegistry<number>((tid) => {
+		if (this.#broken !== undefined || this.#log || this.#replay) {
+			return;
+		}
+		try {
+			this.#exports.wl_thread_drop(tid);
+		} catch {
+			// the VM is marked broken, and nothing is there to take an error thrown from a finalizer
+		}
+	});
 
 	readonly #encoder = new TextEncoder();
 	readonly #decoder = new TextDecoder();
@@ -457,8 +466,8 @@ export class LuaVM {
 		if (name === 'pop_string') {
 			return this.#top();
 		}
-		if (name === 'take_stash' && this.#stash) {
-			return [...this.#stash];
+		if (name === 'take_stash') {
+			return [...(this.#top() as Uint8Array)];
 		}
 		return null;
 	}
@@ -552,11 +561,9 @@ export class LuaVM {
 				return this.#encoder.encode(value).length;
 			}
 			case 'take_stash': {
-				if (!same(this.#stash ? [...this.#stash] : null, written)) {
+				if (!same([...(this.#pop() as Uint8Array)], written)) {
 					throw new SnapshotMismatchError('Lua would receive different bytes');
 				}
-				this.#stash = undefined;
-				this.#pop();
 				return null;
 			}
 			default: {
@@ -790,19 +797,26 @@ export class LuaVM {
 	}
 
 	async #wait(tid: number, promise: unknown): Promise<unknown> {
-		let pending = promise;
-		for (;;) {
-			let args: unknown[];
-			try {
-				args = [true, await pending];
-			} catch (error) {
-				args = [false, error];
+		// Held by this call alone, which only the promise it waits on keeps: collected, it tells #abandoned the wait is over
+		const ticket = {};
+		this.#abandoned.register(ticket, tid, ticket);
+		try {
+			let pending = promise;
+			for (;;) {
+				let args: unknown[];
+				try {
+					args = [true, await pending];
+				} catch (error) {
+					args = [false, error];
+				}
+				const value = this.#resume(tid, args);
+				if (!this.#waiting) {
+					return value;
+				}
+				pending = value;
 			}
-			const value = this.#resume(tid, args);
-			if (!this.#waiting) {
-				return value;
-			}
-			pending = value;
+		} finally {
+			this.#abandoned.unregister(ticket);
 		}
 	}
 
@@ -918,18 +932,22 @@ export class LuaVM {
 			pop_number: () => this.#pop() as number,
 			pop_ref: () => this.#newRef(this.#pop()),
 			pop_function: () => this.#luaFunctions.get(this.#pop() as AnyFunction),
+			// The bytes take the value's place on the stack until Lua takes them: Lua allocates in between, which can run
+			// __gc metamethods that stash values of their own, and the stack keeps each call's apart.
 			stash: () => {
 				const value = this.#top();
+				let bytes: Uint8Array;
 				if (typeof value === 'string') {
-					this.#stash = this.#encoder.encode(value);
+					bytes = this.#encoder.encode(value);
 				} else if (value instanceof ArrayBuffer) {
-					this.#stash = new Uint8Array(value);
+					bytes = new Uint8Array(value);
 				} else if (ArrayBuffer.isView(value)) {
-					this.#stash = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+					bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
 				} else {
 					return -1;
 				}
-				return this.#stash.length;
+				stack[stack.length - 1] = bytes;
+				return bytes.length;
 			},
 			pop_string: () => {
 				const value = this.#top() as string;
@@ -1001,21 +1019,18 @@ export class LuaVM {
 				if (encoded.length <= SCRATCH_SIZE) {
 					this.#bytes().set(encoded, this.#scratch);
 				} else {
-					// a copy, as Lua may collect garbage, running __gc metamethods that convert values, before it takes it
-					this.#encoded = new Uint8Array(encoded);
+					// a copy on the stack, as Lua may collect garbage, running __gc metamethods that convert values, before it
+					// takes it
+					stack.push(new Uint8Array(encoded));
 				}
 				return encoded.length;
 			},
 			take_encoded: (ptr: number) => {
-				this.#bytes().set(this.#encoded, ptr);
-				this.#encoded = EMPTY_BYTES;
+				this.#bytes().set(this.#pop() as Uint8Array, ptr);
 			},
 			take_stash: (ptr: number) => {
-				if (this.#stash) {
-					this.#memory(ptr, this.#stash.length).set(this.#stash);
-				}
-				this.#stash = undefined;
-				this.#pop();
+				const bytes = this.#pop() as Uint8Array;
+				this.#memory(ptr, bytes.length).set(bytes);
 			},
 			get: () => this.#result(() => {
 				const key = this.#pop();

@@ -82,6 +82,10 @@ static size_t slot(const Proto *p) {
 static Compiled lookup(const Proto *p) {
 	static const Proto *last;
 	static Compiled lastfn;
+	/* bytecode keeps a prototype's flags, so load() can make a flagged prototype when nothing is attached */
+	if (capacity == 0) {
+		return NULL;
+	}
 	if (p == last) {
 		return lastfn;
 	}

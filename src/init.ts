@@ -65,7 +65,8 @@ export function init(dir = '.'): string[] {
 		'src/main.lua': MAIN,
 		'test/main.test.lua': TEST,
 		'.luarc.json': LUARC,
-		'.gitignore': 'node_modules\nbuild\n.wrangler\n.dev.vars\n',
+		// wrangler dev reads secrets from either of .dev.vars and .env
+		'.gitignore': 'node_modules\nbuild\n.wrangler\n.dev.vars*\n.env*\n',
 	};
 	const written: string[] = [];
 	for (const [file, content] of Object.entries(files)) {

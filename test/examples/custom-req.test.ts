@@ -47,7 +47,10 @@ describe('the custom-req example', () => {
 
 	it('reports a request without a body as null, and no query as an empty object', async () => {
 		const response = await mf.dispatchFetch('http://localhost/inspect');
-		expect(await response.json()).toMatchObject({ method: 'GET', query: {}, body: null });
+		const body = await json<{ query: Record<string, string>; }>(response);
+		expect(body).toMatchObject({ method: 'GET', body: null });
+		// toMatchObject would take a query holding the URL itself as matching {}
+		expect(body.query).toEqual({});
 	});
 
 	it('forwards a modified copy of a request and returns a modified copy of the response', async () => {
@@ -66,6 +69,16 @@ describe('the custom-req example', () => {
 		expect(received?.headers.get('content-type')).toBe('application/json');
 		expect(received?.headers.get('x-forwarded-host')).toBe('localhost');
 		expect(received?.headers.has('cookie')).toBe(false);
+	});
+
+	it('refuses to forward to another origin named in the path', async () => {
+		for (const path of ['/forward/https://evil.example.com/login', '/forward/%2F%2Fevil.example.com/login']) {
+			received = undefined;
+			const response = await mf.dispatchFetch(`http://localhost${path}`, { headers: { authorization: 'Bearer secret' } });
+			expect(response.status, path).toBe(400);
+			expect(received, path).toBeUndefined();
+			await response.arrayBuffer();
+		}
 	});
 
 	it('reads a cloned body twice', async () => {

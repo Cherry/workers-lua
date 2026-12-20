@@ -41,7 +41,12 @@ end)
 
 -- Sends the request on to UPSTREAM with a new URL and an extra header, keeping its method, headers and body
 router:any('/forward/*', function(request, route)
-	local target = js.new(URL, route.params['*'] .. route.url.search, route.env.UPSTREAM)
+	local base = js.new(URL, route.env.UPSTREAM)
+	local target = js.new(URL, route.params['*'] .. route.url.search, base)
+	-- the rest of the path may be a URL of its own (/forward/https://elsewhere), which would replace UPSTREAM
+	if target.origin ~= base.origin then
+		return Response.text('Refusing to forward off-site', { status = 400 })
+	end
 	-- new Request(url, request) copies the request; unlike the incoming one, its headers can be changed
 	local outgoing = js.new(Request, target.href, request)
 	outgoing.headers:set('x-forwarded-host', route.url.host)

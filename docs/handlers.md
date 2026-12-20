@@ -29,7 +29,7 @@ The main module's table is the Worker's exports. The build loads it to see what 
 | `worker.WorkerEntrypoint()` classes | a named `WorkerEntrypoint`, for service bindings with an `entrypoint` |
 | `worker.WorkflowEntrypoint()` classes, and classes your wrangler config's `workflows` name | a `WorkflowEntrypoint` class |
 
-Every method of a class (except `new` and metamethods) is callable by RPC, with arguments and results passed as structured-clonable values.
+Every method of a class is callable by RPC, with arguments and results passed as structured-clonable values, except `new` and those named with a leading underscore. The same goes for the main table's functions. So name a helper that callers mustn't reach `_load` rather than `load`, or keep it a local function: a Worker bound to yours, or a client of a Durable Object's stub, can call anything else.
 
 ```lua
 local worker = require('worker')

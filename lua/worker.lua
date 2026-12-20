@@ -167,7 +167,15 @@ end
 -- The parameters of a query string, or of a URL's query: name = value, the first value of a repeated name
 function worker.query(url)
 	local params = {}
-	local query = url:match('%?([^#]*)') or url
+	-- a ? after the # is part of the fragment
+	local query = url:match('^[^?#]*%?([^#]*)')
+	if not query then
+		-- a URL or a path without a ? has no parameters; any other text is a query string itself
+		if url:find('^%a[%w+.-]*://') or url:sub(1, 1) == '/' then
+			return params
+		end
+		query = url
+	end
 	for pair in query:gmatch('[^&]+') do
 		local name, value = pair:match('^([^=]*)=?(.*)$')
 		-- a form-encoded query writes spaces as +
@@ -208,10 +216,24 @@ function worker.cookies.parse(source)
 	return cookies
 end
 
+-- Whether text can be an attribute's value: a ; or a control character would start another attribute or header
+local function attribute(text, what)
+	text = tostring(text)
+	if text:find('[;%c]') then
+		error('invalid cookie ' .. what, 3)
+	end
+	return text
+end
+
 -- A Set-Cookie header value. options: maxAge (seconds), expires (epoch seconds), path, domain, secure, httpOnly,
--- sameSite ('Strict', 'Lax' or 'None') and partitioned
+-- sameSite ('Strict', 'Lax' or 'None') and partitioned. The value is escaped; a name, path, domain or sameSite that
+-- would break out of its place in the header raises an error.
 function worker.cookies.serialize(name, value, options)
 	options = options or {}
+	-- a cookie name is an HTTP token
+	if name == '' or name:find("[^%w!#$%%&'*+.^_`|~-]") then
+		error('invalid cookie name', 2)
+	end
 	local parts = { name .. '=' .. escape(value) }
 	if options.maxAge then
 		parts[#parts + 1] = 'Max-Age=' .. math.floor(options.maxAge)
@@ -220,13 +242,13 @@ function worker.cookies.serialize(name, value, options)
 		parts[#parts + 1] = 'Expires=' .. os.date('!%a, %d %b %Y %H:%M:%S GMT', options.expires)
 	end
 	if options.domain then
-		parts[#parts + 1] = 'Domain=' .. options.domain
+		parts[#parts + 1] = 'Domain=' .. attribute(options.domain, 'domain')
 	end
 	if options.path then
-		parts[#parts + 1] = 'Path=' .. options.path
+		parts[#parts + 1] = 'Path=' .. attribute(options.path, 'path')
 	end
 	if options.sameSite then
-		parts[#parts + 1] = 'SameSite=' .. options.sameSite
+		parts[#parts + 1] = 'SameSite=' .. attribute(options.sameSite, 'sameSite')
 	end
 	if options.secure then
 		parts[#parts + 1] = 'Secure'
@@ -421,9 +443,11 @@ end
 
 -- Waits ms milliseconds
 function worker.sleep(ms)
-	js.await(js.new(Promise, function(resolve)
+	local promise = js.new(Promise, function(resolve)
 		global.setTimeout(resolve, ms)
-	end))
+	end)
+	-- true: nothing else holds the promise, so a sleep whose request was cancelled doesn't keep its thread
+	js.await(promise, true)
 end
 
 -- Runs fn(...) concurrently, returning a promise of its result, to wait on with js.await or hand to ctx:waitUntil()
