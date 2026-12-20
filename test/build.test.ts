@@ -9,21 +9,28 @@ import {
 	it,
 } from 'vitest';
 
-import { build } from '../src/build.js';
-import { durableObjectClasses } from '../src/config.js';
+import { build, watchBuild } from '../src/build.js';
+import { durableObjectClasses, workerEntrypointClasses, workflowClasses } from '../src/config.js';
 import { createWorker } from '../src/runtime/worker.js';
 import { rejection } from './helpers.js';
 
+const repoRoot = path.resolve(import.meta.dirname, '..');
 const dirs: string[] = [];
 
-function project(files: Record<string, string>): string {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workers-lua-'));
+function project(files: Record<string, string>, base = os.tmpdir()): string {
+	fs.mkdirSync(base, { recursive: true });
+	const dir = fs.mkdtempSync(path.join(base, 'workers-lua-'));
 	dirs.push(dir);
 	for (const [file, content] of Object.entries(files)) {
 		fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
 		fs.writeFileSync(path.join(dir, file), content);
 	}
 	return dir;
+}
+
+// Under the repo's .cache so cloudflare.config.ts resolves `cf/config` from node_modules
+function cfProject(files: Record<string, string>): string {
+	return project(files, path.join(repoRoot, '.cache'));
 }
 
 afterEach(() => {
@@ -54,6 +61,23 @@ describe('durableObjectClasses', () => {
 			],
 		})).toEqual(['Cache', 'Lobby']);
 	});
+
+	it('reads active classes from cloudflare.config.ts exports', () => {
+		const config = {
+			exports: {
+				Counter: { type: 'durable-object', state: 'created' },
+				Incoming: { type: 'durable-object', state: 'expecting-transfer' },
+				Old: { type: 'durable-object', state: 'deleted' },
+				Moved: { type: 'durable-object', state: 'renamed' },
+				Gone: { type: 'durable-object', state: 'transferred' },
+				Flow: { type: 'workflow' },
+				Api: { type: 'worker' },
+			},
+		};
+		expect(durableObjectClasses(config)).toEqual(['Counter', 'Incoming']);
+		expect(workflowClasses(config)).toEqual(['Flow']);
+		expect(workerEntrypointClasses(config)).toEqual(['Api']);
+	});
 });
 
 describe('build', () => {
@@ -62,44 +86,44 @@ describe('build', () => {
 			'src/main.lua': 'local worker = require(\'worker\')\nreturn { fetch = function()\n\tfor _ in worker.chunks(nil) do end\n\treturn \'\'\nend }',
 			'wrangler.toml': 'name = "x"\n',
 		});
-		const result = build({ root });
+		const result = await build({ root });
 		const worker = createWorker({ wasm: new WebAssembly.Module(fs.readFileSync(result.wasmFile)), snapshot: new Uint8Array(fs.readFileSync(result.dataFile)), main: 'main' });
 		const error = await rejection(worker.handlers.fetch(new Request('http://localhost/'), {}, {}));
 		expect(error.message).toMatch(/^workers-lua\/lua\/worker\.lua:\d+: attempt to index a nil value$/);
 		expect(error.stack).toMatch(/\n {4}at worker\.chunks \(workers-lua\/lua\/worker\.lua:\d+\)\n {4}at main\.fetch \(src\/main\.lua:3\)\n/);
 	});
 
-	it('bundles the sources under their module names and exports the config\'s Durable Objects', () => {
+	it('bundles the sources under their module names and exports the config\'s Durable Objects', async () => {
 		const root = project({
 			'src/main.lua': 'return { Counter = { fetch = function() end } }',
 			'src/lib/init.lua': 'return {}',
 			'src/lib/util.lua': 'return {}',
 			'wrangler.toml': 'name = "x"\n[[durable_objects.bindings]]\nname = "C"\nclass_name = "Counter"\n',
 		});
-		const result = build({ root });
+		const result = await build({ root });
 		expect(result.modules).toEqual(expect.arrayContaining(['main', 'lib', 'lib.util', 'js', 'worker', 'worker.router']));
 		expect(result.classes).toEqual([{ name: 'Counter', kind: 'DurableObject', methods: ['fetch'] }]);
 		expect(fs.readFileSync(result.outFile, 'utf8')).toContain('export default worker.handlers;');
 	});
 
-	it('imports cloudflare:email only for sources that mention it', () => {
-		const plain = build({ root: project({ 'src/main.lua': 'return {}', 'wrangler.toml': 'name = "x"\n' }) });
+	it('imports cloudflare:email only for sources that mention it', async () => {
+		const plain = await build({ root: project({ 'src/main.lua': 'return {}', 'wrangler.toml': 'name = "x"\n' }) });
 		expect(fs.readFileSync(plain.outFile, 'utf8')).not.toContain('cloudflare:email');
-		const email = build({ root: project({ 'src/main.lua': 'local email = require(\'cloudflare:email\')\nreturn {}', 'wrangler.toml': 'name = "x"\n' }) });
+		const email = await build({ root: project({ 'src/main.lua': 'local email = require(\'cloudflare:email\')\nreturn {}', 'wrangler.toml': 'name = "x"\n' }) });
 		const output = fs.readFileSync(email.outFile, 'utf8');
 		expect(output).toContain('import * as email from \'cloudflare:email\';');
 		expect(output).toContain('\'cloudflare:email\': email');
 	});
 
-	it('fails when the config names a class the main module doesn\'t export', () => {
+	it('fails when the config names a class the main module doesn\'t export', async () => {
 		const root = project({
 			'src/main.lua': 'return {}',
 			'wrangler.toml': 'name = "x"\n[[durable_objects.bindings]]\nname = "C"\nclass_name = "Counter"\n',
 		});
-		expect(() => build({ root })).toThrow('The wrangler config uses the class \'Counter\', which the main module doesn\'t export');
+		await expect(build({ root })).rejects.toThrow('The wrangler config uses the class \'Counter\', which the main module doesn\'t export');
 	});
 
-	it('exports marked classes with their methods, and the default entrypoint\'s RPC methods, but none named with a leading _', () => {
+	it('exports marked classes with their methods, and the default entrypoint\'s RPC methods, but none named with a leading _', async () => {
 		const root = project({
 			'src/main.lua': [
 				'local worker = require(\'worker\')',
@@ -115,7 +139,7 @@ describe('build', () => {
 			].join('\n'),
 			'wrangler.jsonc': '{ "workflows": [{ "name": "f", "binding": "F", "class_name": "Flow" }] }',
 		});
-		const result = build({ root });
+		const result = await build({ root });
 		expect(result.classes).toEqual([
 			{ name: 'Api', kind: 'WorkerEntrypoint', methods: ['add'] },
 			{ name: 'Counter', kind: 'DurableObject', methods: ['fetch', 'increment'] },
@@ -127,22 +151,22 @@ describe('build', () => {
 		expect(output).toContain('export const Counter = worker.durableObject("Counter", workers.DurableObject, ["fetch","increment"]);');
 	});
 
-	it('fails when Lua and the config disagree on a class\'s kind', () => {
+	it('fails when Lua and the config disagree on a class\'s kind', async () => {
 		const root = project({
 			'src/main.lua': 'return { Flow = require(\'worker\').DurableObject() }',
 			'wrangler.json': '{ "workflows": [{ "name": "f", "binding": "F", "class_name": "Flow" }] }',
 		});
-		expect(() => build({ root })).toThrow('\'Flow\' is a DurableObject in Lua, but the wrangler config uses it as a WorkflowEntrypoint');
+		await expect(build({ root })).rejects.toThrow('\'Flow\' is a DurableObject in Lua, but the wrangler config uses it as a WorkflowEntrypoint');
 	});
 
-	it('imports the npm packages the sources require, in a module of their own', () => {
+	it('imports the npm packages the sources require, in a module of their own', async () => {
 		const root = project({
 			// at the top level, where the build loads it without the packages
 			'src/main.lua': 'local toml = require(\'npm:smol-toml\')\nreturn { parse = function(_, text) return toml.parse(text) end }',
 			'src/lib.lua': 'return require "npm:@scope/name/sub"',
 			'wrangler.toml': 'name = "x"\n',
 		});
-		const result = build({ root });
+		const result = await build({ root });
 		expect(result.warning).toBeUndefined();
 		expect(result.methods).toEqual(['parse']);
 		expect(result.packages).toEqual(['@scope/name/sub', 'smol-toml']);
@@ -156,40 +180,196 @@ describe('build', () => {
 		// a build that no longer requires any leaves no module behind for wrangler to bundle
 		fs.writeFileSync(path.join(root, 'src', 'main.lua'), 'return {}');
 		fs.rmSync(path.join(root, 'src', 'lib.lua'));
-		expect(build({ root }).packagesFile).toBeUndefined();
+		const rebuilt = await build({ root });
+		expect(rebuilt.packagesFile).toBeUndefined();
 		expect(fs.existsSync(path.join(root, 'build', 'packages.js'))).toBe(false);
 	});
 
-	it('falls back to the config\'s classes when the main module can\'t load in Node', () => {
+	it('falls back to the config\'s classes when the main module can\'t load in Node', async () => {
 		const root = project({
 			'src/main.lua': 'error(\'needs workerd\')',
 			'wrangler.json': '{ "durable_objects": { "bindings": [{ "name": "R", "class_name": "Room" }] } }',
 		});
-		const result = build({ root });
+		const result = await build({ root });
 		expect(result.classes).toEqual([{ name: 'Room', kind: 'DurableObject' }]);
 		expect(result.warning).toContain('needs workerd');
 	});
 
-	it('reads JSONC configs with comments', () => {
+	it('reads JSONC configs with comments', async () => {
 		const root = project({
 			'src/main.lua': 'return { Room = {} }',
 			'wrangler.jsonc': '{\n\t// a comment\n\t"durable_objects": { "bindings": [{ "name": "R", "class_name": "Room" }] },\n}',
 		});
-		expect(build({ root }).classes).toEqual([{ name: 'Room', kind: 'DurableObject', methods: [] }]);
+		const result = await build({ root });
+		expect(result.classes).toEqual([{ name: 'Room', kind: 'DurableObject', methods: [] }]);
 	});
 
-	it('fails on a syntax error, naming the file and line', () => {
+	it('reads cloudflare.config.ts exports and function configs with --mode', async () => {
+		const root = cfProject({
+			'src/main.lua': [
+				'return {',
+				'\tfetch = function() return "ok" end,',
+				'\tCounter = { increment = function() end },',
+				'\tFlow = { run = function() end },',
+				'\tApi = { ping = function() end },',
+				'}',
+			].join('\n'),
+			'cloudflare.config.ts': [
+				'import { bindings, defineConfig, exports } from "cf/config";',
+				'export default defineConfig(({ mode }) => ({',
+				'\tworker: {',
+				'\t\tname: "cf-test",',
+				'\t\tcompatibilityDate: "2026-12-01",',
+				'\t\tentrypoint: "./build/worker.js",',
+				'\t\tenv: { MODE: bindings.text(mode ?? "default") },',
+				'\t\texports: {',
+				'\t\t\tCounter: exports.durableObject({ storage: "sqlite" }),',
+				'\t\t\tOld: exports.durableObject({ state: "deleted" }),',
+				'\t\t\tFlow: exports.workflow({ name: "my-flow" }),',
+				'\t\t\tApi: exports.worker(),',
+				'\t\t},',
+				'\t},',
+				'}));',
+			].join('\n'),
+		});
+		const result = await build({ root, mode: 'staging', aot: false, snapshot: false });
+		expect(result.classes).toEqual([
+			{ name: 'Api', kind: 'WorkerEntrypoint', methods: ['ping'] },
+			{ name: 'Counter', kind: 'DurableObject', methods: ['increment'] },
+			{ name: 'Flow', kind: 'WorkflowEntrypoint', methods: ['run'] },
+		]);
+		const envFile = fs.readFileSync(path.join(root, 'build', 'types', 'env.lua'), 'utf8');
+		expect(envFile).toContain('-- Generated by workers-lua from cloudflare.config.ts:');
+		expect(envFile).toContain('---@field MODE "staging"');
+		expect(envFile).toContain('---@class Exports\n---@field Api Fetcher\n---@field Counter DurableObjectNamespace\n---@field Flow Workflow\n');
+	});
+
+	it('names cloudflare.config.ts when a declared export is missing or mismatched', async () => {
+		const missing = cfProject({
+			'src/main.lua': 'return {}',
+			'cloudflare.config.ts': [
+				'import { defineConfig, exports } from "cf/config";',
+				'export default defineConfig({ worker: { name: "x", compatibilityDate: "2026-12-01", exports: { Room: exports.durableObject({ storage: "sqlite" }) } } });',
+			].join('\n'),
+		});
+		await expect(build({ root: missing, aot: false, snapshot: false })).rejects.toThrow('cloudflare.config.ts uses the class \'Room\', which the main module doesn\'t export');
+
+		const mismatch = cfProject({
+			'src/main.lua': 'return { Flow = require(\'worker\').DurableObject() }',
+			'cloudflare.config.ts': [
+				'import { defineConfig, exports } from "cf/config";',
+				'export default defineConfig({ worker: { name: "x", compatibilityDate: "2026-12-01", exports: { Flow: exports.workflow({ name: "flow" }) } } });',
+			].join('\n'),
+		});
+		await expect(build({ root: mismatch, aot: false, snapshot: false })).rejects.toThrow('\'Flow\' is a DurableObject in Lua, but cloudflare.config.ts uses it as a WorkflowEntrypoint');
+	});
+
+	it('prefers cloudflare.config.ts over wrangler.jsonc unless --config selects wrangler', async () => {
+		const root = cfProject({
+			'src/main.lua': 'return { CfObj = {}, WranglerObj = {} }',
+			'cloudflare.config.ts': [
+				'import { defineConfig, exports } from "cf/config";',
+				'export default defineConfig({ worker: { name: "cf", compatibilityDate: "2026-12-01", exports: { CfObj: exports.durableObject({ storage: "sqlite" }) } } });',
+			].join('\n'),
+			'wrangler.jsonc': '{ "name": "wrangler", "durable_objects": { "bindings": [{ "name": "W", "class_name": "WranglerObj" }] } }',
+		});
+		const fromCf = await build({ root, aot: false, snapshot: false });
+		expect(fromCf.classes).toEqual([{ name: 'CfObj', kind: 'DurableObject', methods: [] }]);
+		const fromWrangler = await build({ root, config: 'wrangler.jsonc', aot: false, snapshot: false });
+		expect(fromWrangler.classes).toEqual([{ name: 'WranglerObj', kind: 'DurableObject', methods: [] }]);
+	});
+
+	it('falls back to cloudflare.config.ts exports when the main module can\'t load in Node', async () => {
+		const root = cfProject({
+			'src/main.lua': 'error("needs workerd")',
+			'cloudflare.config.ts': [
+				'import { defineConfig, exports } from "cf/config";',
+				'export default defineConfig({',
+				'\tworker: {',
+				'\t\tname: "fallback",',
+				'\t\tcompatibilityDate: "2026-12-01",',
+				'\t\texports: {',
+				'\t\t\tRoom: exports.durableObject({ storage: "sqlite" }),',
+				'\t\t\tFlow: exports.workflow({ name: "flow" }),',
+				'\t\t\tApi: exports.worker(),',
+				'\t\t},',
+				'\t},',
+				'});',
+			].join('\n'),
+		});
+		const result = await build({ root, aot: false, snapshot: false });
+		expect(result.classes).toEqual([
+			{ name: 'Room', kind: 'DurableObject' },
+			{ name: 'Flow', kind: 'WorkflowEntrypoint', methods: ['run'] },
+			{ name: 'Api', kind: 'WorkerEntrypoint' },
+		]);
+		expect(result.warning).toContain('cloudflare.config.ts');
+	});
+
+	it('fails on a syntax error, naming the file and line', async () => {
 		const root = project({ 'src/main.lua': 'return {\n\tfetch = function(\n}' });
-		expect(() => build({ root })).toThrow('src/main.lua:3:');
+		await expect(build({ root })).rejects.toThrow('src/main.lua:3:');
 	});
 
-	it('fails without a main module', () => {
+	it('fails without a main module', async () => {
 		const root = project({ 'src/other.lua': 'return {}' });
-		expect(() => build({ root })).toThrow('No main module');
+		await expect(build({ root })).rejects.toThrow('No main module');
 	});
 
-	it('refuses modules that shadow the workers-lua library', () => {
+	it('refuses modules that shadow the workers-lua library', async () => {
 		const root = project({ 'src/main.lua': 'return {}', 'src/worker.lua': 'return {}' });
-		expect(() => build({ root })).toThrow('same module name as the workers-lua module \'worker\'');
+		await expect(build({ root })).rejects.toThrow('same module name as the workers-lua module \'worker\'');
+	});
+});
+
+describe('watchBuild', () => {
+	it('rebuilds on Lua and config edits and recovers from errors', async () => {
+		const root = project({
+			'src/main.lua': 'return { one = function() end }',
+			'wrangler.toml': 'name = "x"\n[vars]\nSTAGE = "first"\n',
+		});
+		const builds: string[][] = [];
+		const waiters: ((methods: string[]) => void)[] = [];
+		const nextBuild = () => new Promise<string[]>((resolve) => {
+			const existing = builds.shift();
+			if (existing) {
+				resolve(existing);
+			} else {
+				waiters.push(resolve);
+			}
+		});
+		const errorSeen = Promise.withResolvers<unknown>();
+		const handle = await watchBuild({ root, aot: false, snapshot: false }, {
+			onBuild(result) {
+				const waiter = waiters.shift();
+				if (waiter) {
+					waiter(result.methods);
+				} else {
+					builds.push(result.methods);
+				}
+			},
+			onError(error) {
+				errorSeen.resolve(error);
+			},
+		});
+		try {
+			expect(await nextBuild()).toEqual(['one']);
+
+			// syntax error reports via onError, then recovers on next valid edit
+			fs.writeFileSync(path.join(root, 'src', 'main.lua'), 'return { broken = function(');
+			expect(await errorSeen.promise).toBeInstanceOf(Error);
+
+			const recovered = nextBuild();
+			fs.writeFileSync(path.join(root, 'src', 'main.lua'), 'return { two = function() end }');
+			expect(await recovered).toEqual(['two']);
+
+			// config edit regenerates env.lua
+			const configRebuilt = nextBuild();
+			fs.writeFileSync(path.join(root, 'wrangler.toml'), 'name = "x"\n[vars]\nSTAGE = "second"\n');
+			await configRebuilt;
+			expect(fs.readFileSync(path.join(root, 'build', 'types', 'env.lua'), 'utf8')).toContain('---@field STAGE "second"');
+		} finally {
+			handle.close();
+		}
 	});
 });

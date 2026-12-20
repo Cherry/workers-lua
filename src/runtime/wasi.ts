@@ -18,7 +18,13 @@ export class ExitError extends Error {
 	}
 }
 
-export function createWasi(memory: () => WebAssembly.Memory): Record<string, (...args: never[]) => number> {
+export interface WasiOptions {
+	/** Returns fixed clocks and random bytes so build-time VM snapshots are byte-for-byte reproducible. */
+	deterministic?: boolean;
+}
+
+export function createWasi(memory: () => WebAssembly.Memory, options: WasiOptions = {}): Record<string, (...args: never[]) => number> {
+	const deterministic = options.deterministic === true;
 	const decoder = new TextDecoder();
 	// partial lines of stdout and stderr, printed once complete
 	const pending = ['', '', ''];
@@ -88,6 +94,10 @@ export function createWasi(memory: () => WebAssembly.Memory): Record<string, (..
 			return EBADF;
 		},
 		clock_time_get(id: number, _precision: bigint, time: number): number {
+			if (deterministic) {
+				view().setBigUint64(time, 0n, true);
+				return ESUCCESS;
+			}
 			const ms = id === CLOCK_REALTIME ? Date.now() : performance.now();
 			view().setBigUint64(time, BigInt(Math.round(ms * 1e6)), true);
 			return ESUCCESS;
@@ -98,6 +108,10 @@ export function createWasi(memory: () => WebAssembly.Memory): Record<string, (..
 		},
 		random_get(ptr: number, len: number): number {
 			const bytes = new Uint8Array(memory().buffer, ptr, len);
+			if (deterministic) {
+				bytes.fill(0x55);
+				return ESUCCESS;
+			}
 			// getRandomValues fills at most 64 KiB at a time
 			for (let offset = 0; offset < len; offset += 65536) {
 				crypto.getRandomValues(bytes.subarray(offset, offset + 65536));

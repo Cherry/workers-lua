@@ -2,7 +2,7 @@ import { defineConfig } from 'tsdown';
 
 export default defineConfig([
 	{
-		entry: { index: 'src/index.ts', cli: 'src/cli.ts', vitest: 'src/vitest.ts' },
+		entry: { index: 'src/index.ts', cli: 'src/cli.ts', vite: 'src/vite.ts', vitest: 'src/vitest.ts' },
 		outDir: 'dist',
 		platform: 'node',
 		fixedExtension: false,

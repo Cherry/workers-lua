@@ -304,7 +304,7 @@ export class LuaVM {
 	constructor(module: WebAssembly.Module, options: LuaVMOptions = {}) {
 		this.#hostCalls = this.#imports();
 		const imports: WebAssembly.Imports = {
-			wasi_snapshot_preview1: createWasi(() => this.#exports.memory),
+			wasi_snapshot_preview1: createWasi(() => this.#exports.memory, { deterministic: options.record }),
 			workers_lua: options.record ? this.#recorded(this.#hostCalls) : this.#hostCalls,
 			// csrc/math.c's trigonometric functions
 			Math: { sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan2: Math.atan2 },

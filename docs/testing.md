@@ -183,12 +183,12 @@ it('takes a test-only greeting', async () => {
 
 What differs from `createTestHarness` for a Lua Worker:
 
-- Tests run against the last build, whenever that was, so keep the build in the `test` script.
-- `cf build` bundles with the project's own `wrangler`, so it must be installed.
+- Tests run against the last build, whenever that was, so keep the build in the `test` script (or add `luaWorker()` from `workers-lua/vite` if Vite builds the project).
+- `cf build` delegates to Vite (when `@cloudflare/vite-plugin` is installed) or the project's own `wrangler`.
 - An error the handler raises reaches the test as a 500 response, not as a rejected `fetch`.
 - The Durable Object and Workflow helpers take the name the main module exports the class under, such as `getDurableObjectStorage('Counter', { name: 'visits' })`.
-- A class in the config's `exports` needs no binding. Lua reaches it through `ctx.exports.Counter`.
-- `workers-lua test` and `workers-lua types` read a wrangler config, not a `cloudflare.config.ts`. A project with only the latter has no Lua tests and no generated `Env` types.
+- A class in the config's `exports` needs no binding. Lua reaches it through `ctx.exports.Counter`, which `build/types/env.lua` types for LuaLS.
+- `workers-lua test` and `workers-lua types` also read `cloudflare.config.ts` directly (with `--mode <name>` if needed), so Lua tests and generated `Env`/`Exports` types work in `cf` projects too.
 
 ## Examples
 

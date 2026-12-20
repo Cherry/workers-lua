@@ -15,7 +15,7 @@ afterAll(() => {
 	fs.rmSync(dir, { recursive: true, force: true });
 });
 
-it('bundles the generated Worker, its snapshot, lua.wasm and kernels.wasm with wrangler', () => {
+it('bundles the generated Worker, its snapshot, lua.wasm and kernels.wasm with wrangler', async () => {
 	fs.cpSync(path.join(root, 'examples', 'hello', 'src'), path.join(dir, 'src'), { recursive: true });
 	// a function the build compiles ahead of time
 	fs.writeFileSync(path.join(dir, 'src', 'square.lua'), 'local function square(n)\n\treturn n * n\nend\nreturn square\n');
@@ -29,7 +29,8 @@ it('bundles the generated Worker, its snapshot, lua.wasm and kernels.wasm with w
 	}));
 	fs.mkdirSync(path.join(dir, 'node_modules'));
 	fs.symlinkSync(root, path.join(dir, 'node_modules', 'workers-lua'), 'junction');
-	expect(build({ root: dir }).kernels).toEqual([{ module: 'square', line: 1, name: 'square' }]);
+	const built = await build({ root: dir });
+	expect(built.kernels).toEqual([{ module: 'square', line: 1, name: 'square' }]);
 
 	const result = spawnSync(process.execPath, [path.join(root, 'node_modules', 'wrangler', 'bin', 'wrangler.js'), 'deploy', '--dry-run', '--outdir', 'out'], {
 		cwd: dir,

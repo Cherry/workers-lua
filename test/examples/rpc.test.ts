@@ -14,7 +14,7 @@ import type { Miniflare } from 'miniflare';
 let mf: Miniflare;
 
 beforeAll(async () => {
-	mf = await startWorkers([exampleWorker('rpc-client'), exampleWorker('rpc-server')]);
+	mf = await startWorkers([await exampleWorker('rpc-client'), await exampleWorker('rpc-server')]);
 });
 
 afterAll(async () => {

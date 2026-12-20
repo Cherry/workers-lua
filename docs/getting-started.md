@@ -1,6 +1,6 @@
 # Getting started
 
-You need Node.js 24.10 or later and [wrangler](https://developers.cloudflare.com/workers/wrangler/). To start a Worker in an empty folder:
+You need Node.js 24.10 or later and [wrangler](https://developers.cloudflare.com/workers/wrangler/) or the [`cf` CLI](https://developers.cloudflare.com/workers/cli/). To start a Worker in an empty folder:
 
 ```sh
 mkdir my-worker && cd my-worker
@@ -31,6 +31,33 @@ The wrangler config runs `workers-lua build` as its [custom build](https://devel
 	}
 }
 ```
+
+## Using the `cf` CLI
+
+Pass `--cf` to scaffold a `cloudflare.config.ts` instead of `wrangler.jsonc`:
+
+```sh
+npm install --save-dev workers-lua cf
+npx workers-lua init --cf
+```
+
+`workers-lua build`, `workers-lua types`, and `workers-lua test` all read `cloudflare.config.ts` directly (including function configs with `--mode <name>`).
+
+Since `cloudflare.config.ts` has no custom build hook, there are two ways to run `cf dev` and `cf build`:
+
+- **With Vite (`@cloudflare/vite-plugin`):** Add `luaWorker()` from `workers-lua/vite` before `cloudflare()` in `vite.config.ts`. `cf dev`, `cf build`, and `cf deploy` then rebuild and reload Lua automatically:
+
+```ts
+import { cloudflare } from '@cloudflare/vite-plugin';
+import { defineConfig } from 'vite';
+import { luaWorker } from 'workers-lua/vite';
+
+export default defineConfig({
+	plugins: [luaWorker(), cloudflare()],
+});
+```
+
+- **Without Vite:** Run `npx workers-lua build --watch` alongside `cf dev`, and chain `"build": "workers-lua build && cf build"` in `package.json`. See [examples/test-server](../examples/test-server).
 
 ## Hello world
 

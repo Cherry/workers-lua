@@ -22,7 +22,7 @@ beforeAll(async () => {
 	const outDir = path.join(example, 'build');
 	// relative imports, since Miniflare loads modules from disk without resolving packages
 	const relative = (file: string) => path.relative(outDir, path.join(root, file)).split(path.sep).join('/');
-	const { outFile, dataFile, wasmFile, kernelsFile } = build({
+	const { outFile, dataFile, wasmFile, kernelsFile } = await build({
 		root: example,
 		imports: { runtime: relative('dist/runtime/index.js'), wasm: relative('wasm/lua.wasm') },
 	});
@@ -152,7 +152,7 @@ describe('a Workflow in workerd', () => {
 		const fixture = path.join(root, 'test', 'fixtures', 'workflow');
 		const outDir = path.join(fixture, 'build');
 		const relative = (file: string) => path.relative(outDir, path.join(root, file)).split(path.sep).join('/');
-		const { outFile, dataFile, wasmFile, kernelsFile } = build({
+		const { outFile, dataFile, wasmFile, kernelsFile } = await build({
 			root: fixture,
 			imports: { runtime: relative('dist/runtime/index.js'), wasm: relative('wasm/lua.wasm') },
 		});

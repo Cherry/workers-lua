@@ -16,7 +16,7 @@ import type { Miniflare } from 'miniflare';
 let mf: Miniflare;
 
 beforeAll(async () => {
-	mf = await startWorkers([workerIn(path.join(import.meta.dirname, 'fixtures', 'bindings'))]);
+	mf = await startWorkers([await workerIn(path.join(import.meta.dirname, 'fixtures', 'bindings'))]);
 });
 
 afterAll(async () => {

@@ -73,14 +73,138 @@ describe('workers-lua test', () => {
 		}
 	});
 
+	it('passes the test init --cf scaffolds', async () => {
+		const dir = path.join(root, '.cache', 'init-cf-test');
+		fs.rmSync(dir, { recursive: true, force: true });
+		const written = init(dir, { cf: true });
+		expect(written).toContain('cloudflare.config.ts');
+		expect(written).not.toContain('wrangler.jsonc');
+		try {
+			const { results } = await runTests({ root: dir });
+			expect(results).toEqual([expect.objectContaining({ file: 'test/main.test.lua', ok: true })]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('runs Lua tests against cloudflare.config.ts with bindings, ctx.exports DOs and D1 migrations', async () => {
+		const dir = path.join(root, '.cache', 'cf-lua-tests');
+		fs.rmSync(dir, { recursive: true, force: true });
+		fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+		fs.mkdirSync(path.join(dir, 'test'), { recursive: true });
+		fs.mkdirSync(path.join(dir, 'migrations'), { recursive: true });
+		fs.writeFileSync(path.join(dir, 'cloudflare.config.ts'), [
+			'import { bindings, defineConfig, exports } from "cf/config";',
+			'export default defineConfig(({ mode }) => ({',
+			'\tworker: {',
+			'\t\tname: "cf-lua-tests",',
+			'\t\tcompatibilityDate: "2026-12-01",',
+			'\t\tentrypoint: "./build/worker.js",',
+			'\t\tenv: {',
+			'\t\t\tGREETING: bindings.text(mode ?? "hello"),',
+			'\t\t\tSECRET: bindings.secret(),',
+			'\t\t\tKV: bindings.kv(),',
+			'\t\t\tDB: bindings.d1(),',
+			'\t\t},',
+			'\t\texports: {',
+			'\t\t\tCounter: exports.durableObject({ storage: "sqlite" }),',
+			'\t\t},',
+			'\t},',
+			'}));',
+		].join('\n'));
+		fs.writeFileSync(path.join(dir, '.env'), '# comment\nexport SECRET="top=secret"\n');
+		fs.writeFileSync(path.join(dir, 'migrations', '0001_init.sql'), [
+			'-- create items',
+			'/* block comment; with semicolon */',
+			'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);',
+			'INSERT INTO items (name) VALUES (\'it\'\'s;lua\');',
+		].join('\n'));
+		fs.writeFileSync(path.join(dir, 'src', 'main.lua'), [
+			'local worker = require(\'worker\')',
+			'local toml = require(\'npm:smol-toml\')',
+			'local Counter = worker.DurableObject()',
+			'function Counter:bump()',
+			'\tlocal n = (self.ctx.storage:get(\'n\') or 0) + 1',
+			'\tself.ctx.storage:put(\'n\', n)',
+			'\treturn n',
+			'end',
+			'return {',
+			'\tfetch = function(_, env, ctx)',
+			'\t\tenv.KV:put(\'k\', env.GREETING .. \':\' .. env.SECRET)',
+			'\t\tlocal row = env.DB:prepare(\'SELECT name FROM items LIMIT 1\'):first()',
+			'\t\tlocal count = ctx.exports.Counter:getByName(\'a\'):bump()',
+			'\t\tlocal parsed = toml.parse(\'ok = true\')',
+			'\t\treturn worker.Response.json({ kv = env.KV:get(\'k\'), item = row.name, count = count, ok = parsed.ok })',
+			'\tend,',
+			'\tCounter = Counter,',
+			'}',
+		].join('\n'));
+		fs.writeFileSync(path.join(dir, 'test', 'main.test.lua'), [
+			'local test = require(\'worker.test\')',
+			'test.it(\'reaches bindings, exports, npm and D1\', function()',
+			'\tlocal res = test.fetch(\'/\')',
+			'\ttest.expect(res:json()):toEqual({ kv = \'staging:top=secret\', item = \'it\\\'s;lua\', count = 1, ok = true })',
+			'end)',
+			'test.it(\'other test\', function()',
+			'\ttest.expect(1):toBe(1)',
+			'end)',
+		].join('\n'));
+		try {
+			const { results } = await runTests({ root: dir, mode: 'staging', filter: 'exports' });
+			expect(results).toEqual([expect.objectContaining({ file: 'test/main.test.lua', name: 'reaches bindings, exports, npm and D1', ok: true })]);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('errors clearly when cloudflare.config.ts has no worker section', async () => {
+		const dir = path.join(root, '.cache', 'cf-no-worker');
+		fs.rmSync(dir, { recursive: true, force: true });
+		fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+		fs.mkdirSync(path.join(dir, 'test'), { recursive: true });
+		fs.writeFileSync(path.join(dir, 'cloudflare.config.ts'), 'import { defineConfig } from "cf/config";\nexport default defineConfig({});\n');
+		fs.writeFileSync(path.join(dir, 'src', 'main.lua'), 'return {}');
+		fs.writeFileSync(path.join(dir, 'test', 'main.test.lua'), 'local t = require("worker.test")\nt.it("x", function() end)');
+		try {
+			await expect(runTests({ root: dir })).rejects.toThrow('cloudflare.config.ts has no worker configuration');
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('supports --cf and --mode flags through the CLI', () => {
+		const dir = path.join(root, '.cache', 'cf-cli-test');
+		fs.rmSync(dir, { recursive: true, force: true });
+		const cli = path.join(root, 'dist', 'cli.js');
+		try {
+			const initOut = spawnSync(process.execPath, [cli, 'init', dir, '--cf'], { encoding: 'utf8' });
+			expect(initOut.status, initOut.stderr).toBe(0);
+			expect(fs.existsSync(path.join(dir, 'cloudflare.config.ts'))).toBe(true);
+			fs.writeFileSync(path.join(dir, 'cloudflare.config.ts'), [
+				'import { bindings, defineConfig } from "cf/config";',
+				'export default defineConfig(({ mode }) => ({',
+				'\tworker: { name: "cli-cf", compatibilityDate: "2026-12-01", entrypoint: "./build/worker.js", env: { ENV_MODE: bindings.text(mode ?? "dev") } },',
+				'}));',
+			].join('\n'));
+			const typesOut = spawnSync(process.execPath, [cli, 'types', '--root', dir, '--mode', 'staging'], { encoding: 'utf8' });
+			expect(typesOut.status, typesOut.stderr).toBe(0);
+			expect(fs.readFileSync(path.join(dir, 'build', 'types', 'env.lua'), 'utf8')).toContain('---@field ENV_MODE "staging"');
+			const buildOut = spawnSync(process.execPath, [cli, 'build', '--root', dir, '--mode', 'prod', '--no-aot', '--no-snapshot'], { encoding: 'utf8' });
+			expect(buildOut.status, buildOut.stderr).toBe(0);
+			expect(fs.readFileSync(path.join(dir, 'build', 'types', 'env.lua'), 'utf8')).toContain('---@field ENV_MODE "prod"');
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it('applies the D1 migrations before the tests', async () => {
 		const { results } = await runTests({ root: path.join(root, 'examples', 'd1') });
 		expect(results.length).toBeGreaterThan(0);
 		expect(results.filter(result => !result.ok)).toEqual([]);
 	});
 
-	it('leaves the tests and worker.test out of the production build', () => {
-		const { modules } = build({ root: fixture, aot: false, snapshot: false });
+	it('leaves the tests and worker.test out of the production build', async () => {
+		const { modules } = await build({ root: fixture, aot: false, snapshot: false });
 		expect(modules).toContain('greet');
 		expect(modules).not.toContain('greet.test');
 		expect(modules).not.toContain('worker.test');

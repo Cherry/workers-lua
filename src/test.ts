@@ -1,22 +1,27 @@
-// Runs a project's *.test.lua files inside its Worker, in workerd through Miniflare, with the bindings of its wrangler config.
+// Runs a project's *.test.lua files inside its Worker, in workerd through Miniflare, with the bindings of its
+// cloudflare.config.ts or wrangler config.
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { build, toPosix } from './build.js';
-import { findConfig } from './config.js';
+import { findConfig, loadConfig } from './config.js';
 import { bundlePackages } from './packages.js';
 
+import type { ParsedCloudflareWorker } from './config.js';
+
 export interface TestOptions {
-	/** The project directory, holding the wrangler config. Defaults to the current directory. */
+	/** The project directory, holding cloudflare.config.ts or a wrangler config. Defaults to the current directory. */
 	root?: string;
 	/** The directory of Lua sources, relative to root. Defaults to 'src'. */
 	src?: string;
 	/** The module that returns the handlers. Defaults to 'main'. */
 	main?: string;
-	/** The wrangler config, relative to root. */
+	/** The config file, relative to root. */
 	config?: string;
+	/** The mode passed to a cloudflare.config.ts function config. */
+	mode?: string;
 	/** Runs only the tests whose names contain this text. */
 	filter?: string;
 }
@@ -111,13 +116,225 @@ async function loadWrangler(root: string) {
 	return { wrangler, wranglerFile, miniflare };
 }
 
+// miniflare from cf (or directly, or from wrangler), so cf projects don't need wrangler installed to run Lua tests
+async function loadMiniflare(root: string) {
+	const projectReq = createRequire(path.join(root, 'package.json'));
+	const resolveCandidates = [
+		() => createRequire(projectReq.resolve('cf/package.json')).resolve('miniflare'),
+		() => projectReq.resolve('miniflare'),
+		() => createRequire(projectReq.resolve('wrangler')).resolve('miniflare'),
+		() => createRequire(import.meta.url).resolve('miniflare'),
+	];
+	let miniflareFile: string | undefined;
+	for (const resolve of resolveCandidates) {
+		try {
+			miniflareFile = resolve();
+			break;
+		} catch {
+			// try next
+		}
+	}
+	if (!miniflareFile) {
+		throw new Error('workers-lua test runs the tests with miniflare (via cf or wrangler): npm install -D cf');
+	}
+	const miniflare = await import(pathToFileURL(miniflareFile).href) as typeof import('miniflare');
+	let newest: string | undefined;
+	try {
+		const workerd = createRequire(miniflareFile)('workerd') as { compatibilityDate?: string; };
+		newest = workerd.compatibilityDate;
+	} catch {
+		// workerd compatibilityDate optional
+	}
+	return { miniflare, newest };
+}
+
+function parseEnvFile(file: string): Record<string, string> {
+	const values: Record<string, string> = {};
+	for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+		const eq = line.indexOf('=');
+		if (eq === -1) {
+			continue;
+		}
+		const name = /^\s*(?:export\s+)?([\w.-]+)\s*$/.exec(line.slice(0, eq))?.[1];
+		if (!name) {
+			continue;
+		}
+		let value = line.slice(eq + 1).trim();
+		if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith('\'') && value.endsWith('\''))) {
+			value = value.slice(1, -1);
+		}
+		values[name] = value;
+	}
+	return values;
+}
+
+function splitSqlStatements(sql: string): string[] {
+	const statements: string[] = [];
+	let start = 0;
+	let quote: string | undefined;
+	let i = 0;
+	while (i < sql.length) {
+		const ch = sql[i];
+		const next = sql[i + 1];
+		if (quote) {
+			if (ch === quote) {
+				if (next === quote) {
+					i += 2;
+					continue;
+				}
+				quote = undefined;
+			}
+			i++;
+			continue;
+		}
+		if (ch === '-' && next === '-') {
+			const end = sql.indexOf('\n', i + 2);
+			i = end === -1 ? sql.length : end + 1;
+			continue;
+		}
+		if (ch === '/' && next === '*') {
+			const end = sql.indexOf('*/', i + 2);
+			i = end === -1 ? sql.length : end + 2;
+			continue;
+		}
+		if (ch === '\'' || ch === '"') {
+			quote = ch;
+			i++;
+			continue;
+		}
+		if (ch === ';') {
+			const statement = sql.slice(start, i).trim();
+			if (statement) {
+				statements.push(statement);
+			}
+			start = i + 1;
+		}
+		i++;
+	}
+	const tail = sql.slice(start).trim();
+	if (tail) {
+		statements.push(tail);
+	}
+	return statements;
+}
+
+function miniflareExports(exports: ParsedCloudflareWorker['exports']): Record<string, Record<string, unknown>> | undefined {
+	if (!exports) {
+		return undefined;
+	}
+	const result: Record<string, Record<string, unknown>> = {};
+	for (const [name, exported] of Object.entries(exports)) {
+		if (exported.type === 'durable-object' && 'container' in exported) {
+			const { container: _, ...rest } = exported;
+			result[name] = rest;
+		} else {
+			result[name] = exported;
+		}
+	}
+	return result;
+}
+
+async function runCfTests(
+	root: string,
+	configFile: string,
+	workerConfig: ParsedCloudflareWorker,
+	options: TestOptions,
+	testModules: Record<string, { source: string; path: string; }>,
+): Promise<TestResult[]> {
+	const src = options.src ?? 'src';
+	const outDir = path.join(root, 'build', 'test');
+	const runtimeFile = path.join(packageDir, 'dist', 'runtime', 'index.js');
+	const result = await build({
+		root,
+		src,
+		main: RUNNER,
+		outDir: path.relative(root, outDir),
+		config: configFile,
+		mode: options.mode,
+		imports: { runtime: './runtime.js', wasm: './lua.wasm' },
+		testModules,
+	});
+	if (!result.methods.includes(METHOD)) {
+		throw new Error(`The test build has no ${METHOD} method: ${result.warning ?? 'the main module could not be loaded'}`);
+	}
+
+	const { miniflare, newest } = await loadMiniflare(root);
+	const devVarsFile = path.join(root, '.dev.vars');
+	const dotEnvFile = path.join(root, '.env');
+	const devVars = fs.existsSync(devVarsFile) ? parseEnvFile(devVarsFile) : undefined;
+	const localEnv = fs.existsSync(dotEnvFile) ? parseEnvFile(dotEnvFile) : {};
+	const env = miniflare.resolveLocalBindings(workerConfig.env as Parameters<typeof miniflare.resolveLocalBindings>[0], {
+		workerName: workerConfig.name,
+		localEnv,
+		devVars,
+		mode: options.mode,
+		remoteBindings: false,
+		logger: console,
+	});
+	const modules: Record<string, { type: 'esm' | 'data' | 'wasm'; contents: string | Uint8Array<ArrayBuffer>; }> = {
+		'worker.js': { type: 'esm', contents: fs.readFileSync(result.outFile, 'utf8') },
+		[path.basename(result.dataFile)]: { type: 'data', contents: new Uint8Array(fs.readFileSync(result.dataFile)) },
+		'runtime.js': { type: 'esm', contents: fs.readFileSync(runtimeFile, 'utf8') },
+		[path.basename(result.wasmFile)]: { type: 'wasm', contents: new Uint8Array(fs.readFileSync(result.wasmFile)) },
+	};
+	if (result.kernelsFile) {
+		modules[path.basename(result.kernelsFile)] = { type: 'wasm', contents: new Uint8Array(fs.readFileSync(result.kernelsFile)) };
+	}
+	if (result.packagesFile) {
+		const contents = await bundlePackages(result.packagesFile, { root });
+		modules[path.basename(result.packagesFile)] = { type: 'esm', contents };
+	}
+
+	const compatibilityDate = !workerConfig.compatibilityDate || (newest && workerConfig.compatibilityDate > newest)
+		? (newest ?? '2026-01-01')
+		: workerConfig.compatibilityDate;
+	type MiniflareOpts = ConstructorParameters<typeof miniflare.Miniflare>[0];
+	type NativeWorker = Extract<MiniflareOpts, { workers: unknown[]; }>['workers'][number];
+	type NativeExports = Extract<NativeWorker, { config: { exports?: unknown; }; }>['config']['exports'];
+	const mf = new miniflare.Miniflare({
+		enableDevRegistry: false,
+		workers: [{
+			config: {
+				name: workerConfig.name,
+				compatibilityDate,
+				...(workerConfig.compatibilityFlags && { compatibilityFlags: workerConfig.compatibilityFlags }),
+				env,
+				...(workerConfig.exports && { exports: miniflareExports(workerConfig.exports) as NativeExports }),
+				manifest: { mainModule: 'worker.js', modules },
+			},
+		}],
+	});
+	try {
+		const migrationsDir = path.resolve(path.dirname(configFile), 'migrations');
+		if (fs.existsSync(migrationsDir)) {
+			const migrations = fs.readdirSync(migrationsDir).filter(name => name.endsWith('.sql')).toSorted(byPath);
+			for (const [binding, entry] of Object.entries(workerConfig.env ?? {})) {
+				if (entry.type !== 'd1') {
+					continue;
+				}
+				const db = await mf.getD1Database(binding);
+				for (const migration of migrations) {
+					const statements = splitSqlStatements(fs.readFileSync(path.join(migrationsDir, migration), 'utf8'));
+					if (statements.length > 0) {
+						await db.batch(statements.map(statement => db.prepare(statement)));
+					}
+				}
+			}
+		}
+		const entrypoint: unknown = await mf.getWorker();
+		return await (entrypoint as Runner)[METHOD](options.filter ?? '');
+	} finally {
+		await mf.dispose();
+	}
+}
+
 /** Builds the Worker with its *.test.lua files (from src/ and test/) and runs them in workerd. */
 export async function runTests(options: TestOptions = {}): Promise<TestRun> {
 	const root = path.resolve(options.root ?? '.');
 	const src = options.src ?? 'src';
 	const configFile = findConfig(root, options.config);
 	if (!configFile) {
-		throw new Error(`No wrangler config in ${root}`);
+		throw new Error(`No cloudflare.config.ts or wrangler config in ${root}`);
 	}
 	const files = testFiles(root, [src, 'test']);
 	if (files.length === 0) {
@@ -132,6 +349,15 @@ export async function runTests(options: TestOptions = {}): Promise<TestRun> {
 	});
 	testModules[RUNNER] = { source: runnerSource(options.main ?? 'main', list), path: 'workers-lua/test-runner.lua' };
 
+	const loaded = await loadConfig(configFile, { root, mode: options.mode });
+	if (loaded.format === 'cf') {
+		if (!loaded.parsed?.worker) {
+			throw new Error(`${path.basename(configFile)} has no worker configuration`);
+		}
+		const results = await runCfTests(root, configFile, loaded.parsed.worker, options, testModules);
+		return { files: list.map(({ path: file }) => file), results };
+	}
+
 	const outDir = path.join(root, 'build', 'test');
 	// relative imports, since Miniflare loads modules from disk without resolving packages
 	const importPath = (file: string) => {
@@ -139,7 +365,7 @@ export async function runTests(options: TestOptions = {}): Promise<TestRun> {
 		return relative.startsWith('.') ? relative : `./${relative}`;
 	};
 	const runtimeFile = path.join(packageDir, 'dist', 'runtime', 'index.js');
-	const result = build({
+	const result = await build({
 		root,
 		src,
 		main: RUNNER,
@@ -169,7 +395,7 @@ export async function runTests(options: TestOptions = {}): Promise<TestRun> {
 	}
 	if (result.packagesFile) {
 		// Miniflare loads these modules from disk, where wrangler dev would bundle the packages this one imports
-		const contents = await bundlePackages(result.packagesFile, { wranglerFile, alias: config.alias, define: config.define });
+		const contents = await bundlePackages(result.packagesFile, { root, wranglerFile, alias: config.alias, define: config.define });
 		modules.push({ type: 'ESModule', path: result.packagesFile, contents });
 	}
 	const worker = {

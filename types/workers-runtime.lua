@@ -3,9 +3,13 @@
 -- promise in JavaScript return its value here, since a call waits for it; null and undefined are nil, and
 -- JavaScript arrays index from 1.
 
----The bindings of the Worker's wrangler config. workers-lua build (or workers-lua types) writes build/types/env.lua,
----which adds a field for each binding, var and secret.
+---The bindings of the Worker's config (cloudflare.config.ts or wrangler.*). workers-lua build (or workers-lua types)
+---writes build/types/env.lua, which adds a field for each binding, var and secret.
 ---@class Env
+
+---The Worker's exported classes (ctx.exports). workers-lua build (or workers-lua types) adds a field for each
+---export declared in cloudflare.config.ts.
+---@class Exports
 
 ---A JavaScript value that Lua holds a reference to: index it, call it, and iterate it with pairs.
 ---@class JsObject
@@ -629,6 +633,7 @@ function Tracing:withActiveSpan(span, callback, ...) end
 
 ---@class ExecutionContext
 ---@field props table
+---@field exports Exports
 ---@field tracing Tracing
 local ExecutionContext = {}
 

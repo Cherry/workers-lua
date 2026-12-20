@@ -53,8 +53,8 @@ function load(modules: Map<string, Uint8Array>, kernelsFile?: string): { vm: Lua
 }
 
 describe('ahead-of-time kernels', () => {
-	it('give the interpreter\'s results for every operation, edge case and way of calling them', () => {
-		const result = build({ root: fixture, snapshot: false });
+	it('give the interpreter\'s results for every operation, edge case and way of calling them', async () => {
+		const result = await build({ root: fixture, snapshot: false });
 		expect(result.kernelsFile).toBeDefined();
 		const modules = bytecode(result);
 		const interpreted = load(modules).main.run?.();
@@ -66,35 +66,35 @@ describe('ahead-of-time kernels', () => {
 		expect(compiled.vm.kernelRuns()).toBeGreaterThan(100000);
 	}, 60000);
 
-	it('doesn\'t compile a function whose callee may be reassigned or not yet assigned', () => {
-		const { kernels } = build({ root: fixture });
+	it('doesn\'t compile a function whose callee may be reassigned or not yet assigned', async () => {
+		const { kernels } = await build({ root: fixture });
 		const names = kernels.map(kernel => kernel.name);
 		expect(names).toEqual(expect.arrayContaining(['fib', 'fib2', 'ack', 'twice', 'mandel', 'primes', 'loopsum', 'wide']));
 		expect(names).not.toContain('callsreassigned');
 		expect(names).not.toContain('callsmaybe');
 	}, 30000);
 
-	it('runs changed bytecode in the interpreter rather than with stale kernels', () => {
-		const old = build({ root: fixture });
+	it('runs changed bytecode in the interpreter rather than with stale kernels', async () => {
+		const old = await build({ root: fixture });
 		const root = project('local function f(n) return n * 3 end\nreturn { f = function(n) return f(n) end }');
-		const changed = build({ root, aot: false, snapshot: false });
+		const changed = await build({ root, aot: false, snapshot: false });
 		const { vm, main } = load(bytecode(changed), old.kernelsFile);
 		expect(main.f?.(5)).toBe(15);
 		expect(vm.kernelRuns()).toBe(0);
 	}, 30000);
 
-	it('leaves worker.js as it was when no function compiles, and removes a stale kernels.wasm', () => {
+	it('leaves worker.js as it was when no function compiles, and removes a stale kernels.wasm', async () => {
 		const root = project('local function f(n) return n * 2 end\nreturn { f = function(n) return f(n) end }');
-		const first = build({ root });
+		const first = await build({ root });
 		expect(first.kernels.length).toBeGreaterThan(0);
 		expect(fs.readFileSync(first.outFile, 'utf8')).toContain('import kernels from \'./kernels.wasm\';');
 		fs.writeFileSync(path.join(root, 'src', 'main.lua'), 'return { f = function(s) return s .. "!" end }');
-		const second = build({ root });
+		const second = await build({ root });
 		expect(second.kernels).toEqual([]);
 		expect(second.kernelsFile).toBeUndefined();
 		expect(fs.existsSync(path.join(path.dirname(second.outFile), 'kernels.wasm'))).toBe(false);
 		const before = fs.readFileSync(second.outFile, 'utf8');
-		build({ root, aot: false });
+		await build({ root, aot: false });
 		expect(before).toBe(fs.readFileSync(second.outFile, 'utf8'));
 	}, 30000);
 });

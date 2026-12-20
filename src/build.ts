@@ -6,7 +6,8 @@ import { writeCompiled } from './aot/index.js';
 import {
 	durableObjectClasses,
 	findConfig,
-	readConfig,
+	loadConfig,
+	workerEntrypointClasses,
 	workflowClasses,
 } from './config.js';
 import { LuaVM } from './runtime/lua-vm.js';
@@ -16,7 +17,7 @@ import { writeEnvTypes } from './types.js';
 import type { Kernel } from './aot/index.js';
 
 export interface BuildOptions {
-	/** The project directory, holding the wrangler config. Defaults to the current directory. */
+	/** The project directory, holding cloudflare.config.ts or a wrangler config. Defaults to the current directory. */
 	root?: string;
 	/** The directory of Lua sources, relative to root. Defaults to 'src'. */
 	src?: string;
@@ -24,8 +25,10 @@ export interface BuildOptions {
 	main?: string;
 	/** Where to write worker.js, relative to root. Defaults to 'build'. */
 	outDir?: string;
-	/** The wrangler config, relative to root. Defaults to the first of wrangler.jsonc, wrangler.json and wrangler.toml. */
+	/** The config file, relative to root. Defaults to the first of cloudflare.config.ts, wrangler.jsonc, wrangler.json and wrangler.toml. */
 	config?: string;
+	/** The mode passed to a cloudflare.config.ts function config. */
+	mode?: string;
 	/** Module specifiers for the runtime and the VM, for a worker.js outside a project that depends on workers-lua. */
 	imports?: { runtime: string; wasm: string; };
 	/**
@@ -178,18 +181,21 @@ export function toPosix(file: string): string {
 	return file.split(path.sep).join('/');
 }
 
-function configKind(name: string, durableObjects: string[], workflows: string[]): ClassKind | undefined {
+function configKind(name: string, durableObjects: string[], workflows: string[], entrypoints: string[]): ClassKind | undefined {
 	if (durableObjects.includes(name)) {
 		return 'DurableObject';
 	}
 	if (workflows.includes(name)) {
 		return 'WorkflowEntrypoint';
 	}
+	if (entrypoints.includes(name)) {
+		return 'WorkerEntrypoint';
+	}
 	return undefined;
 }
 
-// The classes to export: those the main module marks or the wrangler config names, with the methods Lua gives them
-function exportedClasses(description: Description | Error, durableObjects: string[], workflows: string[]): ExportedClass[] {
+// The classes to export: those the main module marks or the config names, with the methods Lua gives them
+function exportedClasses(description: Description | Error, durableObjects: string[], workflows: string[], entrypoints: string[], configLabel: string): ExportedClass[] {
 	if (description instanceof Error) {
 		return [
 			...durableObjects.map((name) => {
@@ -198,22 +204,26 @@ function exportedClasses(description: Description | Error, durableObjects: strin
 			...workflows.map((name) => {
 				return { name, kind: 'WorkflowEntrypoint' as const, methods: ['run'] };
 			}),
+			...entrypoints.map((name) => {
+				return { name, kind: 'WorkerEntrypoint' as const };
+			}),
 		];
 	}
 	const classes: ExportedClass[] = [];
 	for (const [name, info] of Object.entries(description.classes)) {
-		const fromConfig = configKind(name, durableObjects, workflows);
+		const fromConfig = configKind(name, durableObjects, workflows, entrypoints);
 		if (info.kind && fromConfig && info.kind !== fromConfig) {
-			throw new Error(`'${name}' is a ${info.kind} in Lua, but the wrangler config uses it as a ${fromConfig}`);
+			throw new Error(`'${name}' is a ${info.kind} in Lua, but ${configLabel} uses it as a ${fromConfig}`);
 		}
 		const kind = info.kind ?? fromConfig;
 		if (kind) {
 			classes.push({ name, kind, methods: info.methods });
 		}
 	}
-	for (const name of [...durableObjects, ...workflows]) {
+	for (const name of [...durableObjects, ...workflows, ...entrypoints]) {
 		if (!description.classes[name]) {
-			throw new Error(`The wrangler config uses the class '${name}', which the main module doesn't export`);
+			const subject = configLabel.startsWith('the ') ? `The ${configLabel.slice(4)}` : configLabel;
+			throw new Error(`${subject} uses the class '${name}', which the main module doesn't export`);
 		}
 	}
 	return classes.toSorted((left, right) => left.name.localeCompare(right.name));
@@ -250,14 +260,16 @@ function packagesModule(packages: string[]): string {
 	return lines.join('\n');
 }
 
-export function build(options: BuildOptions = {}): BuildResult {
+export async function build(options: BuildOptions = {}): Promise<BuildResult> {
 	const root = path.resolve(options.root ?? '.');
 	const srcDir = path.resolve(root, options.src ?? 'src');
 	const main = options.main ?? 'main';
 	const outFile = path.resolve(root, options.outDir ?? 'build', 'worker.js');
 	const imports = options.imports ?? { runtime: 'workers-lua/runtime', wasm: 'workers-lua/lua.wasm' };
 	const configFile = findConfig(root, options.config);
-	const config = configFile ? readConfig(configFile) : {};
+	const loaded = configFile ? await loadConfig(configFile, { root, mode: options.mode }) : undefined;
+	const config = loaded?.config ?? {};
+	const configLabel = loaded?.format === 'cf' ? path.basename(loaded.file) : 'the wrangler config';
 	// first, so an editor has the env's types while the sources don't build yet; a test build's copy would clash with them
 	const typesFile = options.testModules ? undefined : writeEnvTypes(root, path.dirname(outFile), config, configFile);
 
@@ -307,7 +319,7 @@ export function build(options: BuildOptions = {}): BuildResult {
 		}
 	}
 
-	const classes = exportedClasses(description, durableObjectClasses(config), workflowClasses(config));
+	const classes = exportedClasses(description, durableObjectClasses(config), workflowClasses(config), workerEntrypointClasses(config), configLabel);
 	for (const { name } of classes) {
 		if (!IDENTIFIER.test(name)) {
 			throw new Error(`The exported class '${name}' must be named with a valid JavaScript identifier`);
@@ -389,11 +401,80 @@ export function build(options: BuildOptions = {}): BuildResult {
 
 	const warnings: string[] = [];
 	if (description instanceof Error) {
-		warnings.push(`couldn't load the main module to list its exports (${description.message}), so it exports only the wrangler config's classes, without RPC methods`);
+		warnings.push(`couldn't load the main module to list its exports (${description.message}), so it exports only ${configLabel}'s classes, without RPC methods`);
 	}
 	if (snapshotError !== undefined) {
 		warnings.push(`couldn't snapshot the VM (${snapshotError instanceof Error ? snapshotError.message : String(snapshotError)}), so the Worker boots it on its first request`);
 	}
 	const warning = warnings.length > 0 ? warnings.join('; ') : undefined;
 	return { outFile, dataFile, snapshot: snapshot !== undefined, wasmFile: runtimeWasmFile, modules: Object.keys(modules), classes, methods, warning, kernelsFile: aot.kernelsFile, kernels: aot.kernels, packages, packagesFile: packages.length > 0 ? packagesFile : undefined, typesFile };
+}
+
+export interface WatchCallbacks {
+	onBuild?: (result: BuildResult) => void;
+	onError?: (error: unknown) => void;
+}
+
+export interface WatchHandle {
+	close(): void;
+}
+
+/**
+ * Builds the Worker once and watches src/ (and the config file) for changes, rebuilding on edit. Useful alongside
+ * `cf dev` when not using Vite, since cloudflare.config.ts has no build command hook.
+ */
+export async function watchBuild(options: BuildOptions = {}, callbacks: WatchCallbacks = {}): Promise<WatchHandle> {
+	const root = path.resolve(options.root ?? '.');
+	const srcDir = path.resolve(root, options.src ?? 'src');
+	const configFile = findConfig(root, options.config);
+	const configName = configFile ? path.basename(configFile) : undefined;
+	const configDir = configFile ? path.dirname(configFile) : undefined;
+
+	const run = async () => {
+		try {
+			callbacks.onBuild?.(await build(options));
+		} catch (error) {
+			callbacks.onError?.(error);
+		}
+	};
+	await run();
+
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let queue = Promise.resolve();
+	const trigger = () => {
+		if (timer) {
+			clearTimeout(timer);
+		}
+		timer = setTimeout(() => {
+			timer = undefined;
+			queue = queue.then(run);
+		}, 50);
+	};
+
+	const watchers: fs.FSWatcher[] = [];
+	if (fs.existsSync(srcDir)) {
+		watchers.push(fs.watch(srcDir, { recursive: true }, (_event, filename) => {
+			if (!filename || (filename.endsWith('.lua') && !filename.endsWith('.test.lua'))) {
+				trigger();
+			}
+		}));
+	}
+	if (configDir && configName && fs.existsSync(configDir)) {
+		watchers.push(fs.watch(configDir, (_event, filename) => {
+			if (!filename || filename === configName) {
+				trigger();
+			}
+		}));
+	}
+
+	return {
+		close() {
+			if (timer) {
+				clearTimeout(timer);
+			}
+			for (const watcher of watchers) {
+				watcher.close();
+			}
+		},
+	};
 }

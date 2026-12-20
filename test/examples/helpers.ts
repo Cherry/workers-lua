@@ -18,11 +18,11 @@ export function exampleDir(name: string): string {
 }
 
 /** The Miniflare options of the Worker in dir: its build output, with the bindings of its wrangler.jsonc. */
-export function workerIn(dir: string, overrides: Partial<WorkerOptions> = {}): WorkerOptions {
+export async function workerIn(dir: string, overrides: Partial<WorkerOptions> = {}): Promise<WorkerOptions> {
 	const outDir = path.join(dir, 'build');
 	// relative imports, since Miniflare loads modules from disk without resolving packages
 	const relative = (file: string) => path.relative(outDir, path.join(root, file)).split(path.sep).join('/');
-	const { outFile, dataFile, wasmFile, kernelsFile } = build({
+	const { outFile, dataFile, wasmFile, kernelsFile } = await build({
 		root: dir,
 		imports: { runtime: relative('dist/runtime/index.js'), wasm: relative('wasm/lua.wasm') },
 	});
@@ -44,7 +44,7 @@ export function workerIn(dir: string, overrides: Partial<WorkerOptions> = {}): W
 }
 
 /** The Miniflare options of an example Worker. */
-export function exampleWorker(name: string, overrides: Partial<WorkerOptions> = {}): WorkerOptions {
+export function exampleWorker(name: string, overrides: Partial<WorkerOptions> = {}): Promise<WorkerOptions> {
 	return workerIn(exampleDir(name), overrides);
 }
 
@@ -59,8 +59,8 @@ export async function startWorkers(workers: WorkerOptions[], shared: SharedOptio
 }
 
 /** Starts Miniflare with one example Worker. */
-export function startExample(name: string, overrides: Partial<WorkerOptions> = {}, shared: SharedOptions = {}): Promise<Miniflare> {
-	return startWorkers([exampleWorker(name, overrides)], shared);
+export async function startExample(name: string, overrides: Partial<WorkerOptions> = {}, shared: SharedOptions = {}): Promise<Miniflare> {
+	return startWorkers([await exampleWorker(name, overrides)], shared);
 }
 
 /** A response's JSON body, typed for the test reading it. */
