@@ -15,11 +15,11 @@ return {
 }
 ```
 
-`request`, `env`, `ctx` and the rest are the JavaScript objects themselves.
+`request`, `env`, `ctx` and the other arguments are the real JavaScript objects, not copies. [JavaScript values](js-values.md) covers how to use them from Lua.
 
 ## Exports
 
-The main module's table is the Worker's exports. The build loads it to see what it holds:
+The table your main module returns is the Worker's exports. The build loads the module to see what's in it:
 
 | In the table | Exported as |
 | --- | --- |
@@ -29,7 +29,9 @@ The main module's table is the Worker's exports. The build loads it to see what 
 | `worker.WorkerEntrypoint()` classes | a named `WorkerEntrypoint`, for service bindings with an `entrypoint` |
 | `worker.WorkflowEntrypoint()` classes, and classes your wrangler config's `workflows` name | a `WorkflowEntrypoint` class |
 
-Every method of a class is callable by RPC, with arguments and results passed as structured-clonable values, except `new` and those named with a leading underscore. The same goes for the main table's functions. So name a helper that callers mustn't reach `_load` rather than `load`, or keep it a local function: a Worker bound to yours, or a client of a Durable Object's stub, can call anything else.
+Every method on a class is callable over RPC, except `new` and anything named with a leading underscore. The same goes for functions in the main table. Arguments and results are passed as structured-cloneable values.
+
+That means everything else is public: a Worker bound to yours, or a client holding a Durable Object's stub, can call it. Keep a private helper as a local function, or name it `_load` rather than `load`.
 
 ```lua
 local worker = require('worker')
@@ -70,4 +72,10 @@ end
 return { fetch = router.fetch, Counter = Counter, Greeter = Greeter, Flow = Flow }
 ```
 
-A `WorkerEntrypoint` or Workflow instance lives for one call; a Durable Object's instance lives as long as the object. If the main module can't load in Node at build time (say its top level needs a binding), the build warns and exports the classes your wrangler config names, Durable Objects with their event methods only.
+A `WorkerEntrypoint` or Workflow instance lasts for one call. A Durable Object's instance lasts as long as the object does.
+
+## When the build can't load your main module
+
+The build loads your main module in Node, so a top level that needs a binding (for example) will fail there. When that happens the build warns you and exports only the classes your wrangler config names, without RPC methods. Durable Objects still get their event methods: `fetch`, `alarm`, `webSocketMessage`, `webSocketClose` and `webSocketError`.
+
+To avoid it, read bindings inside handlers and methods, not at the top level.

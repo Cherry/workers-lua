@@ -2,7 +2,9 @@
 
 Write Cloudflare Workers in Lua.
 
-workers-lua runs [Lua 5.5](https://www.lua.org) on Cloudflare Workers, compiled to WebAssembly, with a bridge that gives Lua the whole Workers API: `fetch`, KV, D1, R2, Durable Objects, Queues, Workflows, RPC, WebSockets, `crypto`, `caches` and anything else on `env` or the global scope. Asynchronous calls read as ordinary calls, because Lua waits on JavaScript promises with coroutines.
+workers-lua runs [Lua 5.5](https://www.lua.org) on Cloudflare Workers, compiled to WebAssembly. A bridge gives Lua the whole Workers API: `fetch`, KV, D1, R2, Durable Objects, Queues, Workflows, RPC, WebSockets, `crypto`, `caches` and anything else on `env` or the global scope.
+
+There's no `await`. Lua waits on JavaScript promises with coroutines, so asynchronous calls read as ordinary calls.
 
 It is in the spirit of [workers-rs](https://github.com/cloudflare/workers-rs) (Rust) and [cgull](https://github.com/matthewp/cgull) (C).
 
@@ -37,11 +39,18 @@ npx workers-lua init
 npx wrangler dev
 ```
 
-`workers-lua init` writes a `wrangler.jsonc` that builds with workers-lua, a `src/main.lua`, a test in `test/main.test.lua` and a `.luarc.json` for types. `wrangler dev` rebuilds as `src/` changes, and `wrangler deploy` builds before it uploads.
+`workers-lua init` writes four files:
+
+- `wrangler.jsonc`, set up to build with workers-lua
+- `src/main.lua`, your Worker
+- `test/main.test.lua`, a test
+- `.luarc.json`, for types in your editor
+
+`wrangler dev` rebuilds as `src/` changes, and `wrangler deploy` builds before it uploads.
 
 ## Documentation
 
-The docs are in [docs/](docs).
+The docs are in [docs/](docs):
 
 - [Getting started](docs/getting-started.md), with a list of [examples](examples)
 - [Handlers and exports](docs/handlers.md): fetch and the other handlers, Durable Objects, RPC, entrypoints and Workflows
@@ -52,19 +61,45 @@ The docs are in [docs/](docs).
 
 ## Performance
 
-Benchmarked in workerd against the same Worker in Rust ([workers-rs](https://github.com/cloudflare/workers-rs)), C ([cgull](https://github.com/matthewp/cgull)) and JavaScript, typical requests (routing, JSON, bodies and KV) run faster in Lua than in Rust or C, and 5 to 25% slower than in JavaScript. Numeric functions compile ahead of time to WebAssembly and run as fast as Rust. The upload is the largest of the four, at 150 KiB gzipped. See [docs/performance.md](docs/performance.md) for the numbers.
+Benchmarked in workerd against the same Worker in Rust ([workers-rs](https://github.com/cloudflare/workers-rs)), C ([cgull](https://github.com/matthewp/cgull)) and JavaScript:
+
+- Typical requests (routing, JSON, bodies and KV) run faster in Lua than in Rust or C, and 5 to 25% slower than in JavaScript.
+- Numeric functions compile ahead of time to WebAssembly and run as fast as Rust.
+- The upload is the largest of the four, at 150 KiB gzipped.
+
+[docs/performance.md](docs/performance.md) has the numbers.
 
 ## Development
 
 ```sh
 npm install
-node --run build:wasm   # downloads Lua and wasi-sdk (checked against pinned SHA-256 digests) into .cache, and builds wasm/lua.wasm
-node --run test         # lint (ESLint, StyLua and a Lua linter; clang-format, strict warnings and clang-tidy on csrc/), type checks (TypeScript, and LuaLS on types/ and the examples), and tests in Node, workerd and wrangler
-node --run test:package # installs the packed package into a new project, then runs init, test and a dry-run deploy
-node bench/vm.ts        # times lua.wasm in Node: compiling, the first request, CPU-bound Lua and request overhead
+node --run build:wasm
+node --run test
 ```
 
-`scripts/build-wasm.ts` pins Lua 5.5.1 and wasi-sdk 35. Set `WASI_SDK_PATH` to use a local wasi-sdk, or pass `--debug` for an unoptimized build with debug info. `--opt` and `--cold-opt` set the optimization levels of the hot and the other sources, `--out` writes elsewhere, and `--names` keeps function names for size profiles.
+| Command | What it does |
+| --- | --- |
+| `node --run build:wasm` | downloads Lua and wasi-sdk into `.cache`, checked against pinned SHA-256 digests, and builds `wasm/lua.wasm` |
+| `node --run test` | lints, checks types and runs the tests |
+| `node --run test:package` | installs the packed package into a new project, then runs `init`, `test` and a dry-run deploy |
+| `node bench/vm.ts` | times lua.wasm in Node: compiling, the first request, CPU-bound Lua and request overhead |
+
+`node --run test` covers:
+
+- lint: ESLint, StyLua and a Lua linter, plus clang-format, strict warnings and clang-tidy on `csrc/`
+- type checks: TypeScript, and LuaLS on `types/` and the examples
+- tests in Node, workerd and wrangler
+
+### Building lua.wasm
+
+`scripts/build-wasm.ts` pins Lua 5.5.1 and wasi-sdk 35. Set `WASI_SDK_PATH` to use a local wasi-sdk. Its flags:
+
+| Flag | What it does |
+| --- | --- |
+| `--debug` | an unoptimized build with debug info |
+| `--opt`, `--cold-opt` | the optimization levels of the hot sources and of the rest (`O2` and `Oz` by default) |
+| `--out` | writes somewhere other than `wasm/lua.wasm` |
+| `--names` | keeps function names, for size profiles |
 
 ## License
 

@@ -1,6 +1,6 @@
 # Getting started
 
-workers-lua needs Node.js 24.10 or later and [wrangler](https://developers.cloudflare.com/workers/wrangler/). Start a Worker in an empty folder:
+You need Node.js 24.10 or later and [wrangler](https://developers.cloudflare.com/workers/wrangler/). To start a Worker in an empty folder:
 
 ```sh
 mkdir my-worker && cd my-worker
@@ -10,7 +10,14 @@ npx workers-lua init
 npx wrangler dev
 ```
 
-`workers-lua init` writes a `wrangler.jsonc`, a `src/main.lua`, a [test](testing.md) in `test/main.test.lua` and a `.luarc.json` for [types](types.md). The wrangler config runs `workers-lua build` as its [custom build](https://developers.cloudflare.com/workers/wrangler/custom-builds/), so `wrangler dev` rebuilds when `src/` changes and `wrangler deploy` builds before it uploads:
+`workers-lua init` writes four files:
+
+- `wrangler.jsonc`, the wrangler config
+- `src/main.lua`, your Worker
+- `test/main.test.lua`, a [test](testing.md)
+- `.luarc.json`, for [types](types.md) in your editor
+
+The wrangler config runs `workers-lua build` as its [custom build](https://developers.cloudflare.com/workers/wrangler/custom-builds/), so `wrangler dev` rebuilds when `src/` changes and `wrangler deploy` builds before it uploads:
 
 ```jsonc
 {
@@ -26,7 +33,9 @@ npx wrangler dev
 
 ## Examples
 
-See [examples/hello](../examples/hello) for a Worker with a router, middleware, a Durable Object with RPC, a `WorkerEntrypoint`, streaming, cookies, crypto and WebSockets. Smaller examples, most after the [workers-rs examples](https://github.com/cloudflare/workers-rs/tree/main/examples), each tested in `test/examples`:
+[examples/hello](../examples/hello) puts most of it in one Worker: a router, middleware, a Durable Object with RPC, a `WorkerEntrypoint`, streaming, cookies, crypto and WebSockets.
+
+The rest are smaller and show one thing each. Most are based on the [workers-rs examples](https://github.com/cloudflare/workers-rs/tree/main/examples), and each is tested in `test/examples`:
 
 | Example | Shows |
 |---|---|

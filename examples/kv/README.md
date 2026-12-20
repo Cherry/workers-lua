@@ -20,4 +20,4 @@ curl 'localhost:8787/notes?prefix=he'
 
 `wrangler deploy` creates the namespace the first time, since `wrangler.jsonc` gives it no id.
 
-Tests: `npm test` runs [test/notes.test.lua](test/notes.test.lua) with `workers-lua test`, and [test/notes.test.ts](test/notes.test.ts) with the [Workers Vitest integration](../../README.md#javascript-tests-with-the-vitest-integration). [test/examples/kv.test.ts](../../test/examples/kv.test.ts) tests more.
+Tests: `npm test` runs [test/notes.test.lua](test/notes.test.lua) with `workers-lua test`, and [test/notes.test.ts](test/notes.test.ts) with the [Workers Vitest integration](../../docs/testing.md#javascript-tests-with-the-vitest-integration). [test/examples/kv.test.ts](../../test/examples/kv.test.ts) tests more.

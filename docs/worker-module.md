@@ -1,5 +1,7 @@
 # The worker module
 
+`require('worker')` holds the helpers most Workers need:
+
 ```lua
 local worker = require('worker')
 
@@ -34,9 +36,31 @@ local a, b = worker.all(fnA, fnB)    -- runs functions concurrently and returns 
 ctx:waitUntil(worker.spawn(fn))      -- background work after the response
 ```
 
-`init` is a table such as `{ status = 404, headers = { ['cache-control'] = 'no-store' } }`. Digests, HMACs and random bytes are Lua strings of raw bytes; encode them with `worker.hex` or `worker.base64`.
+`init` is a table such as `{ status = 404, headers = { ['cache-control'] = 'no-store' } }`.
 
-- `worker.query` takes a URL, a path or a query string. A URL or path without a `?` has no parameters; other text is read as a query string itself, such as a form-encoded body.
-- `worker.cookies.serialize` escapes the value. A name that isn't a valid cookie name, or a `path`, `domain` or `sameSite` holding a `;` or a control character, raises an error rather than write a header with attributes you didn't set.
-- `worker.password.hash` uses 100,000 iterations of PBKDF2-SHA256, the most Workers' Web Crypto allows, which is below what OWASP recommends for PBKDF2 today (600,000). The stored string records the iteration count, so `verify` keeps working if that changes. For stronger hashing, call a service that runs Argon2 or scrypt.
-- `math.random` is seeded from the runtime's random source in each isolate, but it isn't for secrets: use `worker.crypto.randomBytes` or `randomUUID`.
+Digests, HMACs and random bytes come back as Lua strings of raw bytes. Encode them with `worker.hex` or `worker.base64` to print or store them:
+
+```lua
+worker.hex.encode(worker.crypto.digest('sha256', 'hello'))
+```
+
+## Query strings
+
+`worker.query` takes a URL, a path or a bare query string:
+
+```lua
+worker.query('https://example.com/search?q=lua&page=2') -- { q = 'lua', page = '2' }
+worker.query('/search')                                 -- {}: a URL or path without a ? has no parameters
+worker.query('q=lua&page=2')                            -- { q = 'lua', page = '2' }: any other text is the query itself
+```
+
+The last form also parses a form-encoded body. Values are strings, and a name that repeats keeps its first value.
+
+## Cookies
+
+`worker.cookies.serialize` escapes the value for you. It raises an error for a name that isn't a valid cookie name, or a `path`, `domain` or `sameSite` holding a `;` or a control character, so input can't add attributes you didn't set.
+
+## Passwords and randomness
+
+- `worker.password.hash` uses 100,000 iterations of PBKDF2-SHA256. That's the most Workers' Web Crypto allows, and it's below what OWASP recommends for PBKDF2 today (600,000). The stored string records the iteration count, so `verify` keeps working if that changes. For stronger hashing, call a service that runs Argon2 or scrypt.
+- `math.random` is seeded from the runtime's random source in each isolate, but it isn't for secrets. Use `worker.crypto.randomBytes` or `randomUUID` for those.

@@ -1,6 +1,6 @@
 # Errors
 
-An error raised in Lua that nothing catches fails the request as a `LuaError`. Its stack lists the Lua frames in V8's format, so `wrangler dev` and other tools that read JavaScript stacks show them:
+A Lua error that nothing catches fails the request with a `LuaError`. Its stack lists the Lua frames in V8's format, so `wrangler dev` and anything else that reads JavaScript stacks shows them:
 
 ```
 LuaError: src/main.lua:8: attempt to index a nil value (field 'missing')
@@ -9,8 +9,16 @@ LuaError: src/main.lua:8: attempt to index a nil value (field 'missing')
     at <anonymous> (src/main.lua:19)
 ```
 
-A JavaScript error that passes through Lua, such as one a binding throws, keeps its own frames, and the Lua frames it passed through take the place of the wasm frames that ran them. A frame is named as the calling code named the function, or by the module that holds it (`main.fetch`, `worker.chunks`). A tail call (`return f()`) leaves no frame, as in any Lua traceback.
+When reading a stack:
+
+- A frame is named the way the calling code named the function (`explode`), or after the module that holds it (`main.fetch`, `worker.chunks`).
+- A tail call (`return f()`) leaves no frame, the same as in any Lua traceback.
+- A JavaScript error that passes through Lua, like one a binding throws, keeps its own frames. The Lua frames it passed through replace the wasm frames that ran them.
 
 ## Standard library
 
-All of Lua's standard library is available. There is no file system or process: `io.open` and `os.execute` fail as unavailable, `os.exit` raises an error, and `print` writes to the Worker's logs.
+All of Lua's standard library is available, but a Worker has no file system and no processes:
+
+- `io.open` and `os.execute` fail as unavailable.
+- `os.exit` raises an error.
+- `print` writes to the Worker's logs.
