@@ -11,6 +11,13 @@ describe('the site', function()
 		expect(response:text()):toContain('<h1>Write Cloudflare Workers in Lua.</h1>')
 	end)
 
+	it('gives each page a share image at an absolute URL', function()
+		local image = '<meta property="og:image" content="http://localhost/og.png">'
+		expect(test.fetch('/'):text()):toContain(image)
+		expect(test.fetch('/docs/getting-started'):text()):toContain(image)
+		expect(test.fetch('/elsewhere'):text()):toContain(image)
+	end)
+
 	it('renders every docs page from its Markdown', function()
 		for _, page in ipairs(pages.list) do
 			local response = test.fetch('/docs/' .. page.slug)

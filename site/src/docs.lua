@@ -53,8 +53,8 @@ local function pager(page)
 	return table.concat(parts)
 end
 
--- The whole HTML of a page, from its entry in pages and its rendered Markdown
-function M.page(page, rendered)
+-- The whole HTML of a page, from its entry in pages, its rendered Markdown and the origin it is served from
+function M.page(page, rendered, origin)
 	local title = rendered.title or page.title
 	local body = table.concat({
 		'<div class="docs wrap">',
@@ -69,7 +69,7 @@ function M.page(page, rendered)
 		contents(page.slug, rendered.sections),
 		'</div>',
 	})
-	return layout.page({ title = title, body = body, class = 'docs-page' })
+	return layout.page({ title = title, body = body, class = 'docs-page', origin = origin })
 end
 
 return M

@@ -63,7 +63,7 @@ local START = [[
 
 local M = {}
 
-function M.page()
+function M.page(origin)
 	local body = table.concat({
 		'<main>',
 		'<section class="hero wrap"><div class="pitch">',
@@ -81,7 +81,7 @@ function M.page()
 		START,
 		'</main>',
 	})
-	return layout.page({ body = body, class = 'home' })
+	return layout.page({ body = body, class = 'home', origin = origin })
 end
 
 return M

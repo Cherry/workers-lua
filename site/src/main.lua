@@ -33,12 +33,14 @@ local function page(route, body, status)
 	return Response.html(body, { status = status or 200, headers = headers })
 end
 
--- Pages are rendered once per isolate: the Markdown is deployed with the Worker, so it can't change under it
+-- Pages are rendered once per isolate: the Markdown is deployed with the Worker, so it can't change under it.
+-- They're kept by URL, because a page names its origin and one isolate can answer on several hostnames.
 local rendered = {}
 
 router:get('/', function(_, route)
-	rendered['/'] = rendered['/'] or home.page()
-	return page(route, rendered['/'])
+	local origin = route.url.origin
+	rendered[origin] = rendered[origin] or home.page(origin)
+	return page(route, rendered[origin])
 end)
 
 router:get('/docs', function(_, route)
@@ -48,7 +50,7 @@ end)
 local function notFound(_, route)
 	local body =
 		'<main class="wrap missing"><h1>Not found</h1><p>There’s no page here. Try <a href="/docs/getting-started">the docs</a>.</p></main>'
-	return page(route, layout.page({ title = 'Not found', body = body }), 404)
+	return page(route, layout.page({ title = 'Not found', body = body, origin = route.url.origin }), 404)
 end
 
 router:get('/docs/:slug', function(request, route)
@@ -56,14 +58,16 @@ router:get('/docs/:slug', function(request, route)
 	if not entry then
 		return notFound(request, route)
 	end
-	if not rendered[entry.slug] then
-		local response = route.env.ASSETS:fetch(route.url.origin .. '/docs/' .. entry.slug .. '.md')
+	local origin = route.url.origin
+	local url = origin .. '/docs/' .. entry.slug
+	if not rendered[url] then
+		local response = route.env.ASSETS:fetch(url .. '.md')
 		if not response.ok then
 			error('docs/' .. entry.slug .. '.md is missing from the assets: run the build, which copies it')
 		end
-		rendered[entry.slug] = docs.page(entry, markdown.render(response:text()))
+		rendered[url] = docs.page(entry, markdown.render(response:text()), origin)
 	end
-	return page(route, rendered[entry.slug])
+	return page(route, rendered[url])
 end)
 
 router:notFound(notFound)

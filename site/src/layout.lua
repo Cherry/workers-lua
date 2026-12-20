@@ -10,21 +10,38 @@ M.REPOSITORY = 'https://github.com/Cherry/workers-lua'
 local LOGO =
 	[[<svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><circle cx="15" cy="17" r="11" fill="#e9e6df"/><circle cx="19" cy="13" r="8" fill="#111113"/><circle cx="26" cy="6" r="3.5" fill="#f0c060"/></svg>]]
 
--- options: title, description, body (HTML), and class for the <body>
+-- options: title, description, body (HTML), class for the <body>, and origin, which the page is served from
 function M.page(options)
 	local title = 'workers-lua'
 	if options.title then
 		title = options.title .. ' · workers-lua'
 	end
+	title = escape(title)
+	local description = escape(options.description or 'Write Cloudflare Workers in Lua.')
 	return table.concat({
 		'<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n',
 		'<meta name="viewport" content="width=device-width, initial-scale=1">\n',
 		'<title>',
-		escape(title),
+		title,
 		'</title>\n',
 		'<meta name="description" content="',
-		escape(options.description or 'Write Cloudflare Workers in Lua.'),
+		description,
 		'">\n',
+		'<meta property="og:type" content="website">\n',
+		'<meta property="og:title" content="',
+		title,
+		'">\n',
+		'<meta property="og:description" content="',
+		description,
+		'">\n',
+		-- sites that show a link's image only fetch an absolute URL
+		'<meta property="og:image" content="',
+		escape(options.origin),
+		'/og.png">\n',
+		'<meta property="og:image:width" content="1200">\n',
+		'<meta property="og:image:height" content="630">\n',
+		'<meta property="og:image:alt" content="Write Cloudflare Workers in Lua, beside a Worker written in Lua.">\n',
+		'<meta name="twitter:card" content="summary_large_image">\n',
 		'<meta name="color-scheme" content="dark">\n',
 		'<link rel="icon" href="/favicon.svg" type="image/svg+xml">\n',
 		'<link rel="preconnect" href="https://fonts.googleapis.com">\n',
