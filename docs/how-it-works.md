@@ -39,6 +39,8 @@ Every module is compiled to bytecode in the same VM the Worker runs, so a syntax
 
 The build then loads your main module to find what it exports, and writes `build/worker.js` with a JavaScript export for each handler, class and RPC method (see [Exports](handlers.md#exports)).
 
+If your sources require [npm packages](js-values.md#npm-packages), it also writes `build/packages.js`, which imports each one for wrangler to bundle.
+
 ## Snapshots
 
 Most of a cold start is V8 compiling the wasm that booting runs: libc, the standard library, loading modules. So the build boots the VM itself. It loads the modules, without running your main module, and saves the result as `build/snapshot.bin`. That file holds the memory that changed and a log of the JavaScript calls Lua made along the way.

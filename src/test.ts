@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 
 import { build, toPosix } from './build.js';
 import { findConfig } from './config.js';
+import { bundlePackages } from './packages.js';
 
 export interface TestOptions {
 	/** The project directory, holding the wrangler config. Defaults to the current directory. */
@@ -107,7 +108,7 @@ async function loadWrangler(root: string) {
 	const miniflareFile = createRequire(wranglerFile).resolve('miniflare');
 	const wrangler = await import(pathToFileURL(wranglerFile).href) as typeof import('wrangler');
 	const miniflare = await import(pathToFileURL(miniflareFile).href) as typeof import('miniflare');
-	return { wrangler, miniflare };
+	return { wrangler, wranglerFile, miniflare };
 }
 
 /** Builds the Worker with its *.test.lua files (from src/ and test/) and runs them in workerd. */
@@ -151,24 +152,32 @@ export async function runTests(options: TestOptions = {}): Promise<TestRun> {
 		throw new Error(`The test build has no ${METHOD} method: ${result.warning ?? 'the main module could not be loaded'}`);
 	}
 
-	const { wrangler, miniflare } = await loadWrangler(root);
+	const { wrangler, wranglerFile, miniflare } = await loadWrangler(root);
 	const config = wrangler.unstable_readConfig({ config: configFile });
 	const { workerOptions } = wrangler.unstable_getMiniflareWorkerOptions(config);
 	type WorkerOptions = Extract<Parameters<typeof miniflare.convertV4MiniflareOptions>[0], { workers: unknown; }>['workers'][number];
 	// a date past what the installed workerd knows (init writes today's) runs at its newest, as wrangler dev does
 	const newest = wrangler.unstable_getDevCompatibilityDate();
+	const modules: { type: 'ESModule' | 'Data' | 'CompiledWasm'; path: string; contents?: string; }[] = [
+		{ type: 'ESModule', path: result.outFile },
+		{ type: 'Data', path: result.dataFile },
+		{ type: 'ESModule', path: runtimeFile },
+		{ type: 'CompiledWasm', path: result.wasmFile },
+	];
+	if (result.kernelsFile) {
+		modules.push({ type: 'CompiledWasm', path: result.kernelsFile });
+	}
+	if (result.packagesFile) {
+		// Miniflare loads these modules from disk, where wrangler dev would bundle the packages this one imports
+		const contents = await bundlePackages(result.packagesFile, { wranglerFile, alias: config.alias, define: config.define });
+		modules.push({ type: 'ESModule', path: result.packagesFile, contents });
+	}
 	const worker = {
 		...(workerOptions as WorkerOptions),
 		...(config.compatibility_date && config.compatibility_date > newest && { compatibilityDate: newest }),
 		name: config.name,
 		modulesRoot: commonAncestor(outDir, packageDir),
-		modules: [
-			{ type: 'ESModule', path: result.outFile },
-			{ type: 'Data', path: result.dataFile },
-			{ type: 'ESModule', path: runtimeFile },
-			{ type: 'CompiledWasm', path: result.wasmFile },
-			...(result.kernelsFile ? [{ type: 'CompiledWasm' as const, path: result.kernelsFile }] : []),
-		],
+		modules,
 	} as WorkerOptions;
 	const mf = new miniflare.Miniflare(miniflare.convertV4MiniflareOptions({ workers: [worker] }));
 	try {

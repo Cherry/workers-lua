@@ -59,7 +59,7 @@ The docs are at [workers-lua.jross.dev](https://workers-lua.jross.dev/docs), bui
 - [Bindings](https://workers-lua.jross.dev/docs/bindings): KV, D1, R2, Durable Objects, Queues and service bindings from Lua
 - [Types](https://workers-lua.jross.dev/docs/types) for the Lua language server
 - [Testing](https://workers-lua.jross.dev/docs/testing) with `*.test.lua`, the Workers Vitest integration or a test server (`createTestHarness` or `@cloudflare/test-server`)
-- [JavaScript values](https://workers-lua.jross.dev/docs/js-values), [the worker module](https://workers-lua.jross.dev/docs/worker-module), [the router](https://workers-lua.jross.dev/docs/router) and [errors](https://workers-lua.jross.dev/docs/errors)
+- [JavaScript values and npm packages](https://workers-lua.jross.dev/docs/js-values), [the worker module](https://workers-lua.jross.dev/docs/worker-module), [the router](https://workers-lua.jross.dev/docs/router) and [errors](https://workers-lua.jross.dev/docs/errors)
 - [How it works](https://workers-lua.jross.dev/docs/how-it-works), [performance](https://workers-lua.jross.dev/docs/performance) and [limitations](https://workers-lua.jross.dev/docs/limitations)
 
 ## Performance

@@ -23,3 +23,5 @@ bench/apps/*/target
 bench/apps/*/node_modules
 bench/apps/*/build
 bench/results.json
+# a package checked in for the tests of npm: requires
+!test/fixtures/packages/node_modules

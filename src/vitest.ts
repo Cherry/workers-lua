@@ -52,7 +52,7 @@ export function luaWorker(options: BuildOptions = {}): LuaWorkerPlugin {
 					return;
 				}
 				// the tests don't import worker.js, so its change alone wouldn't rerun them
-				for (const output of [result.outFile, result.dataFile, result.kernelsFile]) {
+				for (const output of [result.outFile, result.dataFile, result.kernelsFile, result.packagesFile]) {
 					if (output) {
 						vitest.invalidateFile(output);
 					}

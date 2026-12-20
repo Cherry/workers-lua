@@ -1,0 +1,7 @@
+{
+	"name": "packages",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	// shout requires Node's events module
+	"compatibility_flags": ["nodejs_compat"]
+}

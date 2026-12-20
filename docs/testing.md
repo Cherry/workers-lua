@@ -65,6 +65,8 @@ Nothing is reset between tests, so give each test its own keys, or clear what it
 
 `workers-lua build` leaves out the test files and `worker.test`, so neither ships in your Worker. `types/worker/test.lua` types `worker.test` for the language server.
 
+[npm packages](js-values.md#npm-packages) that your Worker or its tests require are bundled for the run with wrangler's esbuild, using your wrangler config's `alias` and `define`. That is close to what `wrangler dev` does but not the same code, so a package that behaves differently between the two is worth reporting.
+
 ## JavaScript tests with the Vitest integration
 
 The [Workers Vitest integration](https://developers.cloudflare.com/workers/testing/vitest-integration/), `@cloudflare/vitest-plugin`, runs Vitest tests inside workerd, beside your Worker. Add `luaWorker()` from `workers-lua/vitest` before it:

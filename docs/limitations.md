@@ -22,6 +22,16 @@ end
 table.sort(keys, function(a, b) return scores[a] < scores[b] end)
 ```
 
+## JavaScript libraries
+
+Lua can [require an npm package](js-values.md#npm-packages), but some JavaScript APIs have no Lua spelling:
+
+- A tagged template, such as the `sql` tag of postgres.js. Use the function form a library offers instead, which for postgres.js is `sql.unsafe(query, params)`.
+- A callback the library calls synchronously can't wait on a promise, as [above](#waiting-on-promises).
+- Lua can't require a JavaScript file of your own, only a package.
+
+Packages are checked less than the rest: the tests here run an ES module and a CommonJS package that requires a Node module. The `pg` driver loads and opens a socket, but nothing here runs it against a database, or runs Browser Rendering's Puppeteer at all.
+
 ## Cancelled requests
 
 A handler that is waiting on a promise when its request is cancelled never continues. That happens when the client disconnects, or when the runtime finds the request hung. Nothing tells you at the time.

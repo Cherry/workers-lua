@@ -45,6 +45,16 @@ describe('workers-lua test', () => {
 		expect(named['loading the file']).toMatchObject({ file: 'test/broken.test.lua', ok: false, error: 'test/broken.test.lua:1: could not set up' });
 	});
 
+	it('bundles the npm packages the Worker and its tests require', async () => {
+		const { results } = await runTests({ root: path.join(import.meta.dirname, 'fixtures', 'packages') });
+		expect(results.map(({ name, ok, error }) => {
+			return { name, ok, error };
+		})).toEqual([
+			{ name: 'packages > are required by the Worker', ok: true },
+			{ name: 'packages > are required by a test', ok: true },
+		]);
+	});
+
 	it('runs only the tests whose names contain the filter', async () => {
 		const { results } = await runTests({ root: fixture, filter: 'bindings' });
 		expect(results.map(result => result.name)).toEqual(['loading the file', 'api > reaches the bindings']);

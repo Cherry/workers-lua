@@ -135,6 +135,31 @@ describe('build', () => {
 		expect(() => build({ root })).toThrow('\'Flow\' is a DurableObject in Lua, but the wrangler config uses it as a WorkflowEntrypoint');
 	});
 
+	it('imports the npm packages the sources require, in a module of their own', () => {
+		const root = project({
+			// at the top level, where the build loads it without the packages
+			'src/main.lua': 'local toml = require(\'npm:smol-toml\')\nreturn { parse = function(_, text) return toml.parse(text) end }',
+			'src/lib.lua': 'return require "npm:@scope/name/sub"',
+			'wrangler.toml': 'name = "x"\n',
+		});
+		const result = build({ root });
+		expect(result.warning).toBeUndefined();
+		expect(result.methods).toEqual(['parse']);
+		expect(result.packages).toEqual(['@scope/name/sub', 'smol-toml']);
+		const packages = fs.readFileSync(path.join(root, 'build', 'packages.js'), 'utf8');
+		expect(packages).toContain('import * as package0 from "@scope/name/sub";\nimport * as package1 from "smol-toml";');
+		expect(packages).toContain('export default { "npm:@scope/name/sub": package0, "npm:smol-toml": package1 };');
+		const output = fs.readFileSync(result.outFile, 'utf8');
+		expect(output).toContain('import packages from \'./packages.js\';');
+		expect(output).toContain('\'cloudflare:sockets\': sockets, ...packages };');
+
+		// a build that no longer requires any leaves no module behind for wrangler to bundle
+		fs.writeFileSync(path.join(root, 'src', 'main.lua'), 'return {}');
+		fs.rmSync(path.join(root, 'src', 'lib.lua'));
+		expect(build({ root }).packagesFile).toBeUndefined();
+		expect(fs.existsSync(path.join(root, 'build', 'packages.js'))).toBe(false);
+	});
+
 	it('falls back to the config\'s classes when the main module can\'t load in Node', () => {
 		const root = project({
 			'src/main.lua': 'error(\'needs workerd\')',
