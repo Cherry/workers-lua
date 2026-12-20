@@ -40,4 +40,15 @@ describe('the site', function()
 		expect(test.fetch('/docs/nope').status):toBe(404)
 		expect(test.fetch('/elsewhere').status):toBe(404)
 	end)
+
+	it('asks search engines not to index previews', function()
+		expect(test.fetch('/').headers:get('x-robots-tag')):toBeNil()
+		test.env.ENVIRONMENT = 'preview'
+		local ok, err = pcall(function()
+			expect(test.fetch('/').headers:get('x-robots-tag')):toBe('noindex')
+			expect(test.fetch('/docs/nope').headers:get('x-robots-tag')):toBe('noindex')
+		end)
+		test.env.ENVIRONMENT = 'production'
+		assert(ok, err)
+	end)
 end)

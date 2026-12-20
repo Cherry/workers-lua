@@ -16,6 +16,13 @@
 	"observability": {
 		"enabled": true
 	},
+	"vars": {
+		"ENVIRONMENT": "production"
+	},
 	// lets Workers Builds make a preview of each pull request with wrangler preview
-	"previews": {}
+	"previews": {
+		"vars": {
+			"ENVIRONMENT": "preview"
+		}
+	}
 }

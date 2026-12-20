@@ -19,32 +19,42 @@ local HEADERS = {
 	['x-content-type-options'] = 'nosniff',
 }
 
-local function page(body, status)
-	return Response.html(body, { status = status or 200, headers = HEADERS })
+-- Previews serve the same pages as the real site, so search engines shouldn't list them as well
+local PREVIEW_HEADERS = { ['x-robots-tag'] = 'noindex' }
+for name, value in pairs(HEADERS) do
+	PREVIEW_HEADERS[name] = value
+end
+
+local function page(route, body, status)
+	local headers = HEADERS
+	if route.env.ENVIRONMENT == 'preview' then
+		headers = PREVIEW_HEADERS
+	end
+	return Response.html(body, { status = status or 200, headers = headers })
 end
 
 -- Pages are rendered once per isolate: the Markdown is deployed with the Worker, so it can't change under it
 local rendered = {}
 
-router:get('/', function()
+router:get('/', function(_, route)
 	rendered['/'] = rendered['/'] or home.page()
-	return page(rendered['/'])
+	return page(route, rendered['/'])
 end)
 
 router:get('/docs', function(_, route)
 	return Response.redirect(route.url.origin .. '/docs/' .. pages.list[1].slug, 302)
 end)
 
-local function notFound()
+local function notFound(_, route)
 	local body =
 		'<main class="wrap missing"><h1>Not found</h1><p>There’s no page here. Try <a href="/docs/getting-started">the docs</a>.</p></main>'
-	return page(layout.page({ title = 'Not found', body = body }), 404)
+	return page(route, layout.page({ title = 'Not found', body = body }), 404)
 end
 
-router:get('/docs/:slug', function(_, route)
+router:get('/docs/:slug', function(request, route)
 	local entry = pages.bySlug[route.params.slug]
 	if not entry then
-		return notFound()
+		return notFound(request, route)
 	end
 	if not rendered[entry.slug] then
 		local response = route.env.ASSETS:fetch(route.url.origin .. '/docs/' .. entry.slug .. '.md')
@@ -53,7 +63,7 @@ router:get('/docs/:slug', function(_, route)
 		end
 		rendered[entry.slug] = docs.page(entry, markdown.render(response:text()))
 	end
-	return page(rendered[entry.slug])
+	return page(route, rendered[entry.slug])
 end)
 
 router:notFound(notFound)
