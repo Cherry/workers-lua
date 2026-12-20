@@ -1,5 +1,5 @@
-// Builds an example Worker from its folder and runs it in workerd (through Miniflare) with the bindings its wrangler config
-// declares, so each example's config lives in one place.
+// Builds a Worker from its folder and runs it in workerd (through Miniflare) with the bindings its wrangler config declares,
+// so each example's config lives in one place.
 import path from 'node:path';
 
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
@@ -17,9 +17,8 @@ export function exampleDir(name: string): string {
 	return path.join(root, 'examples', name);
 }
 
-/** The Miniflare options of an example Worker: its build output, with the bindings of its wrangler.jsonc. */
-export function exampleWorker(name: string, overrides: Partial<WorkerOptions> = {}): WorkerOptions {
-	const dir = exampleDir(name);
+/** The Miniflare options of the Worker in dir: its build output, with the bindings of its wrangler.jsonc. */
+export function workerIn(dir: string, overrides: Partial<WorkerOptions> = {}): WorkerOptions {
 	const outDir = path.join(dir, 'build');
 	// relative imports, since Miniflare loads modules from disk without resolving packages
 	const relative = (file: string) => path.relative(outDir, path.join(root, file)).split(path.sep).join('/');
@@ -42,6 +41,11 @@ export function exampleWorker(name: string, overrides: Partial<WorkerOptions> = 
 		],
 		...overrides,
 	} as WorkerOptions;
+}
+
+/** The Miniflare options of an example Worker. */
+export function exampleWorker(name: string, overrides: Partial<WorkerOptions> = {}): WorkerOptions {
+	return workerIn(exampleDir(name), overrides);
 }
 
 /**
