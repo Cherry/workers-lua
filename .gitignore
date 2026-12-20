@@ -1,0 +1,22 @@
+node_modules
+dist
+coverage
+*.log
+
+# downloaded Lua sources and wasi-sdk
+.cache
+# built by scripts/build-wasm.ts
+wasm
+
+# wrangler
+.wrangler
+.dev.vars
+
+# workers-lua build output
+examples/*/build
+test/fixtures/*/build
+bench/out
+bench/apps/*/target
+bench/apps/*/node_modules
+bench/apps/*/build
+bench/results.json
