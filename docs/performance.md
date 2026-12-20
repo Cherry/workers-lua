@@ -6,16 +6,16 @@ Request times are the mean of thousands of sequential requests, made by another 
 
 | | Lua | Rust | cgull | JS |
 | --- | ---: | ---: | ---: | ---: |
-| upload, gzip | 150 KiB | 78 KiB | 33 KiB | 1 KiB |
-| upload | 399 KiB | 222 KiB | 89 KiB | 2 KiB |
-| workerd startup | 192 ms | 188 ms | 192 ms | 185 ms |
-| first request | 16 ms | 10 ms | 11 ms | 6 ms |
-| `GET /` text | 183 µs | 203 µs | 219 µs | 154 µs |
-| `GET /json/:name` | 195 µs | 207 µs | 222 µs | 157 µs |
-| `POST /echo` (JSON in and out) | 266 µs | 277 µs | 286 µs | 213 µs |
-| `GET /kv` | 899 µs | 935 µs | 955 µs | 850 µs |
-| `/strings` (join 10,000 strings) | 1118 µs | 860 µs | 3712 µs | 448 µs |
-| `/fib/25` (recursive) | 450 µs | 440 µs | 460 µs | 875 µs |
+| upload, gzip | 155 KiB | 78 KiB | 33 KiB | 1 KiB |
+| upload | 411 KiB | 222 KiB | 89 KiB | 2 KiB |
+| workerd startup | 249 ms | 266 ms | 248 ms | 231 ms |
+| first request | 18 ms | 12 ms | 14 ms | 6 ms |
+| `GET /` text | 187 µs | 208 µs | 231 µs | 159 µs |
+| `GET /json/:name` | 191 µs | 209 µs | 248 µs | 154 µs |
+| `POST /echo` (JSON in and out) | 256 µs | 281 µs | 305 µs | 235 µs |
+| `GET /kv` | 1073 µs | 1119 µs | 1183 µs | 1004 µs |
+| `/strings` (join 10,000 strings) | 956 µs | 882 µs | 4088 µs | 420 µs |
+| `/fib/25` (recursive) | 450 µs | 430 µs | 480 µs | 870 µs |
 
 ## What this shows
 
@@ -23,15 +23,15 @@ Request times are the mean of thousands of sequential requests, made by another 
 
 **Numeric code compiles to Rust's speed.** `fib` compiles ahead of time, so it runs about as fast as Rust and C, and twice as fast as JavaScript. Interpreted, it took 12.7 ms. That's about 25 times slower, which is the gap PUC Lua has natively too.
 
-**Loops over tables and strings gain less.** `/strings` runs 15 to 25% faster compiled than interpreted. It takes about 1.3 times as long as Rust and 2.5 times as long as JavaScript, and beats C. Most of its time goes on making and interning 10,000 strings, which compiling can't skip.
+**Loops over tables and strings gain less.** `/strings` runs 15 to 25% faster compiled than interpreted. It takes about 1.1 times as long as Rust and 2.3 times as long as JavaScript, and beats C. Most of its time goes on making and interning 10,000 strings, which compiling can't skip.
 
-**It's the largest bundle.** lua-core.wasm carries an interpreter, the standard library and libc in 110 KiB gzipped. The snapshot adds 30 KiB, and compiled functions a few KiB. That's well within Workers' limits, but nearly twice Rust's. `--no-snapshot` brings it to about 130 KiB, with a first request about 2 ms slower.
+**It's the largest bundle.** lua-core.wasm carries an interpreter, the standard library and libc in 111 KiB gzipped. The snapshot adds 34 KiB, and compiled functions a few KiB. That's well within Workers' limits, at about twice Rust's. `--no-snapshot` brings it to about 130 KiB, with a first request about 2 ms slower.
 
-**The first request is slower.** It takes 16 ms, against 10 ms for Rust and 6 ms for JavaScript, because it compiles the interpreter's wasm as it runs: about 120 functions, mostly the 28 KB interpreter loop. The snapshot already skips booting the VM. Starting the VM as the module loads instead measured slower overall in workerd.
+**The first request is slower.** It takes 18 ms, against 12 ms for Rust and 6 ms for JavaScript, because it compiles the interpreter's wasm as it runs: about 120 functions, mostly the 28 KB interpreter loop. The snapshot already skips booting the VM. Starting the VM as the module loads instead measured slower overall in workerd.
 
 ## Build choices
 
-lua.wasm compiles the interpreter's hot path (the VM, tables, strings, the GC and the bridge) for speed, and the rest for size.
+lua.wasm compiles the interpreter's hot path (the VM, tables, strings, the GC, the allocator and the bridge) for speed, and the rest for size.
 
 Running Binaryen's `wasm-opt` on it saves under 5% gzipped while slowing the interpreter, so the build doesn't use it.
 

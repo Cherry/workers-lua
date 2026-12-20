@@ -1246,6 +1246,8 @@ unsigned int wl_makeseed(void) {
 EXPORT(wl_init) void wl_init(void) {
 	mainL = luaL_newstate();
 	luaL_openlibs(mainL);
+	/* Workers keep modules alive and allocate per-request garbage, which generational GC collects without rescanning them */
+	lua_gc(mainL, LUA_GCGEN);
 	lua_newtable(mainL);
 	lua_rawsetp(mainL, LUA_REGISTRYINDEX, &KEY_CACHE);
 	lua_getfield(mainL, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);

@@ -256,13 +256,16 @@ function Router:dispatch(request, route)
 		if candidate.index > foundIndex then
 			break
 		end
-		segments = segments or split(path)
-		local params = match(candidate, segments, sent)
-		if params then
-			allowed = true
-			if allows(candidate, method) then
-				route.params = params
-				return candidate.handler(request, route)
+		-- a static match already precludes 405, so skip earlier dynamic routes whose method can't match
+		if not (found and not allows(candidate, method)) then
+			segments = segments or split(path)
+			local params = match(candidate, segments, sent)
+			if params then
+				allowed = true
+				if allows(candidate, method) then
+					route.params = params
+					return candidate.handler(request, route)
+				end
 			end
 		end
 	end
@@ -281,12 +284,23 @@ end
 -- The path of an absolute URL, between its host and its query or fragment, and where it starts and ends
 local function pathOf(href)
 	local authority = find(href, '://', 1, true)
-	local start = authority and find(href, '[/?#]', authority + 3)
-	if not start or sub(href, start, start) ~= '/' then
+	if not authority then
 		return '/'
 	end
-	local stop = find(href, '[?#]', start + 1)
-	stop = stop and stop - 1 or #href
+	local from = authority + 3
+	local start = find(href, '/', from, true)
+	local query = find(href, '?', from, true)
+	local hash = find(href, '#', from, true)
+	if not start or (query and query < start) or (hash and hash < start) then
+		return '/'
+	end
+	local stop = #href
+	if query and query - 1 < stop then
+		stop = query - 1
+	end
+	if hash and hash - 1 < stop then
+		stop = hash - 1
+	end
 	return sub(href, start, stop), start, stop
 end
 

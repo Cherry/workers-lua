@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "lua.h"
 #include "lauxlib.h"
@@ -49,6 +50,7 @@ _Static_assert(offsetof(GCObject, marked) == 5, "GCObject");
 _Static_assert(offsetof(TString, shrlen) == 7 && offsetof(TString, hash) == 8 && offsetof(TString, u.lnglen) == 12, "TString");
 _Static_assert(offsetof(Table, lsizenode) == 7 && offsetof(Table, asize) == 8 && offsetof(Table, array) == 12 && offsetof(Table, node) == 16 && offsetof(Table, metatable) == 20, "Table");
 _Static_assert(sizeof(Node) == 24 && offsetof(Node, u.key_tt) == 9 && offsetof(Node, u.next) == 12 && offsetof(Node, u.key_val) == 16, "Node");
+_Static_assert(sizeof(unsigned) == 4, "lenhint size");
 _Static_assert(BLACKBIT == 5 && WHITEBITS == 0x18, "GC colors");
 _Static_assert(LUA_VSHRSTR == 0x04 && LUA_VLNGSTR == 0x14 && LUA_VTABLE == 0x05 && BIT_ISCOLLECTABLE == 0x40, "tags");
 _Static_assert(((PF_VAHID | PF_VATAB | PF_FIXED | 0x80) & WL_PF_BASE) == 0, "WL_PF_BASE is free");
@@ -61,6 +63,7 @@ int wl_floatforloop(lua_State *L, StkId ra);
 void wl_pushclosure(lua_State *L, Proto *p, UpVal **encup, StkId base, StkId ra);
 int wl_next(lua_State *L);
 int wl_ipairsaux(lua_State *L);
+int wl_int2str(char *buff, lua_Integer i);
 
 lua_State *wl_main_state(void);
 
@@ -343,6 +346,22 @@ EXPORT(wl_b_len) int32_t wl_b_len(lua_State *L, StkId ra, const TValue *rb) {
 
 /* ra := ra .. ... .. ra+n-1 of strings and numbers (OP_CONCAT) */
 EXPORT(wl_b_concat) int32_t wl_b_concat(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t n) {
+	/* short string .. integer is common in loops and avoids luaV_concat's general dispatch */
+	if (n == 2 && ttisshrstring(s2v(ra)) && ttisinteger(s2v(ra + 1))) {
+		TString *ts = tsvalue(s2v(ra));
+		size_t l1 = (size_t)ts->shrlen;
+		char buff[LUAI_MAXSHORTLEN + 24];
+		memcpy(buff, getshrstr(ts), l1);
+		size_t l2 = (size_t)wl_int2str(buff + l1, ivalue(s2v(ra + 1)));
+		size_t len = l1 + l2;
+		if (len <= LUAI_MAXSHORTLEN) {
+			ci->u.l.savedpc = savedpc;
+			L->top.p = ra + 2;
+			setsvalue2s(L, ra, luaS_newlstr(L, buff, len));
+			luaC_condGC(L, (void)0, (void)0);
+			return 1;
+		}
+	}
 	for (int32_t i = 0; i < n; i++) {
 		if (!ttisstring(s2v(ra + i)) && !ttisnumber(s2v(ra + i))) {
 			return 0;

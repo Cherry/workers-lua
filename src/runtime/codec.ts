@@ -87,8 +87,9 @@ export class Reader {
 			case TAG_ARRAY: {
 				const count = this.#u32();
 				const array: unknown[] = [];
+				array.length = count;
 				for (let i = 0; i < count; i++) {
-					array.push(this.#value());
+					array[i] = this.#value();
 				}
 				return array;
 			}
@@ -168,7 +169,8 @@ export class Writer {
 		const start = this.#at + 5;
 		let length = 0;
 		for (; length < value.length; length++) {
-			const code = value.codePointAt(length) ?? 0x80;
+			// eslint-disable-next-line unicorn/prefer-code-point -- non-ASCII units (>= 0x80) fall through to TextEncoder
+			const code = value.charCodeAt(length);
 			if (code >= 0x80) {
 				break;
 			}
@@ -224,11 +226,12 @@ export class Writer {
 				}
 				return true;
 			}
-			const entries = Object.entries(value as object);
-			this.#tag(TAG_OBJECT, entries.length);
-			for (const [key, item] of entries) {
+			const object = value as Record<string, unknown>;
+			const keys = Object.keys(object);
+			this.#tag(TAG_OBJECT, keys.length);
+			for (const key of keys) {
 				this.#string(key);
-				if (!this.#value(item, deep, depth + 1)) {
+				if (!this.#value(object[key], deep, depth + 1)) {
 					return false;
 				}
 			}

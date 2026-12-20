@@ -625,7 +625,8 @@ export class LuaVM {
 	#writeAscii(value: string, scratch = this.#scratch): number {
 		const bytes = this.#bytes();
 		for (let i = 0; i < value.length; i++) {
-			const code = value.codePointAt(i) ?? 0x80;
+			// eslint-disable-next-line unicorn/prefer-code-point -- non-ASCII units (>= 0x80) fall back to TextEncoder
+			const code = value.charCodeAt(i);
 			if (code >= 0x80) {
 				return -1;
 			}

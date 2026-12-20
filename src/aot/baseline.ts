@@ -110,6 +110,7 @@ const WASM = {
 	i32Eq: 0x46,
 	i32Ne: 0x47,
 	i32LtS: 0x48,
+	i32LtU: 0x49,
 	i64Eqz: 0x50,
 	i64Eq: 0x51,
 	i64Ne: 0x52,
@@ -1130,9 +1131,113 @@ class FunctionCompiler {
 	#len(pc: number, ra: Ref, rb: Ref): void {
 		const body = this.#body;
 		const tag = this.#i32[2] ?? 0;
+		const table = this.#i32[0] ?? 0;
+		const hint = this.#i32[1] ?? 0;
+		const array = this.#i32[3] ?? 0;
 		const length = this.#i64[0] ?? 0;
+		const slow = () => {
+			body.get(STATE);
+			this.#address(ra);
+			this.#address(rb);
+			this.#call('len');
+			this.#bailIfZero(pc);
+		};
 		this.#tag(rb);
 		body.set(tag);
+		body.get(tag).byte(WASM.i32Const).s32(T_TABLE)
+			.byte(WASM.i32Eq);
+		this.#if();
+		this.#pointer(rb);
+		body.set(table);
+		// Checks Lua 5.5's lenhint at array[0] for a border at hint or hint + 1, covering t[#t + 1] = v without calling luaH_getn
+		body.get(table).byte(WASM.i32Load).u32(2)
+			.u32(T_METATABLE)
+			.byte(WASM.i32Eqz);
+		body.get(table).byte(WASM.i32Load).u32(2)
+			.u32(T_ASIZE)
+			.byte(WASM.i32Const)
+			.s32(2)
+			.byte(WASM.i32LtU)
+			.byte(WASM.i32Eqz)
+			.byte(WASM.i32And);
+		this.#if();
+		body.get(table).byte(WASM.i32Load).u32(2)
+			.u32(T_ARRAY)
+			.set(array);
+		body.get(array).byte(WASM.i32Load).u32(2)
+			.u32(0)
+			.set(hint);
+		// 1 <= hint <= asize - 2 keeps 0-based indices hint - 1, hint and hint + 1 inside the array part
+		body.get(hint).byte(WASM.i32Eqz).byte(WASM.i32Eqz);
+		body.get(hint).get(table).byte(WASM.i32Load)
+			.u32(2)
+			.u32(T_ASIZE)
+			.byte(WASM.i32Const)
+			.s32(1)
+			.byte(WASM.i32Sub)
+			.byte(WASM.i32LtU)
+			.byte(WASM.i32And);
+		this.#if();
+		// t[hint] ~= nil and t[hint + 1] == nil: border is hint
+		body.get(array).get(hint).byte(WASM.i32Add)
+			.byte(WASM.i32Load8U)
+			.u32(0)
+			.u32(4)
+			.byte(WASM.i32Const)
+			.s32(0x0F)
+			.byte(WASM.i32And)
+			.byte(WASM.i32Eqz);
+		body.get(array).get(hint).byte(WASM.i32Add)
+			.byte(WASM.i32Load8U)
+			.u32(0)
+			.u32(3)
+			.byte(WASM.i32Const)
+			.s32(0x0F)
+			.byte(WASM.i32And)
+			.byte(WASM.i32Eqz)
+			.byte(WASM.i32Eqz)
+			.byte(WASM.i32And);
+		this.#if();
+		this.#store(ra, I64, T_INT, () => body.get(hint).byte(WASM.i64ExtendI32U));
+		this.#else();
+		// t[hint + 1] ~= nil and t[hint + 2] == nil: border is hint + 1, update lenhint
+		body.get(array).get(hint).byte(WASM.i32Add)
+			.byte(WASM.i32Load8U)
+			.u32(0)
+			.u32(4)
+			.byte(WASM.i32Const)
+			.s32(0x0F)
+			.byte(WASM.i32And)
+			.byte(WASM.i32Eqz)
+			.byte(WASM.i32Eqz);
+		body.get(array).get(hint).byte(WASM.i32Add)
+			.byte(WASM.i32Load8U)
+			.u32(0)
+			.u32(5)
+			.byte(WASM.i32Const)
+			.s32(0x0F)
+			.byte(WASM.i32And)
+			.byte(WASM.i32Eqz)
+			.byte(WASM.i32And);
+		this.#if();
+		body.get(hint).byte(WASM.i32Const).s32(1)
+			.byte(WASM.i32Add)
+			.set(hint);
+		body.get(array).get(hint).byte(WASM.i32Store)
+			.u32(2)
+			.u32(0);
+		this.#store(ra, I64, T_INT, () => body.get(hint).byte(WASM.i64ExtendI32U));
+		this.#else();
+		slow();
+		this.#end();
+		this.#end();
+		this.#else();
+		slow();
+		this.#end();
+		this.#else();
+		slow();
+		this.#end();
+		this.#else();
 		body.get(tag).byte(WASM.i32Const).s32(T_SHORT)
 			.byte(WASM.i32Eq);
 		this.#if();
@@ -1151,11 +1256,8 @@ class FunctionCompiler {
 			.set(length);
 		this.#store(ra, I64, T_INT, () => body.get(length));
 		this.#else();
-		body.get(STATE);
-		this.#address(ra);
-		this.#address(rb);
-		this.#call('len');
-		this.#bailIfZero(pc);
+		slow();
+		this.#end();
 		this.#end();
 		this.#end();
 	}

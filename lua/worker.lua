@@ -281,9 +281,16 @@ local URLSAFE_DECODE = js.tojs({ alphabet = 'base64url' })
 -- Base64 and hex in Lua, for Node 24, which lacks Uint8Array's methods for them that workerd has. They're checked for
 -- on each call rather than at load, as a build records the loaded library in Node into the snapshot workerd starts from.
 local B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-local B64_VALUES = {}
-for i = 1, #B64 do
-	B64_VALUES[B64:byte(i)] = i - 1
+-- Built on first fallback decode so Workers on workerd don't carry the lookup table in their snapshot
+local B64_VALUES
+local function b64Values()
+	if not B64_VALUES then
+		B64_VALUES = {}
+		for i = 1, #B64 do
+			B64_VALUES[B64:byte(i)] = i - 1
+		end
+	end
+	return B64_VALUES
 end
 local URLSAFE_CHARS = { ['+'] = '-', ['/'] = '_', ['='] = '' }
 local STANDARD_CHARS = { ['-'] = '+', ['_'] = '/' }
@@ -326,11 +333,12 @@ local function base64Decode(text, urlsafe)
 		error('invalid base64', 3)
 	end
 	local out = {}
+	local values = b64Values()
 	for i = 1, #text, 4 do
 		local group = text:sub(i, i + 3)
 		local n = 0
 		for j = 1, 4 do
-			n = (n << 6) | (B64_VALUES[group:byte(j)] or 0)
+			n = (n << 6) | (values[group:byte(j)] or 0)
 		end
 		out[#out + 1] = string.char(n >> 16, (n >> 8) & 255, n & 255):sub(1, #group - 1)
 	end
