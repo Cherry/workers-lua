@@ -12,9 +12,10 @@ import { createTestHarness } from 'wrangler';
 
 const server = createTestHarness({ workers: [{ configPath: './wrangler.jsonc' }] });
 
+// longer than the default 10 seconds, which building and starting workerd for the first time can pass
 beforeAll(async () => {
 	await server.listen();
-});
+}, 60000);
 
 afterEach(async () => {
 	// fresh storage and a fresh isolate for each test, so the users the Worker keeps in memory start empty

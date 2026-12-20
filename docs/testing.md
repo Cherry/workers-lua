@@ -1,6 +1,6 @@
 # Testing
 
-There are three ways to test a Lua Worker. Each runs it in workerd, the runtime that runs Workers, with the bindings of your wrangler config.
+There are three ways to test a Lua Worker. Each runs it in workerd, the runtime that runs Workers, with the bindings of your config.
 
 ## Lua tests
 
@@ -78,7 +78,11 @@ it('reads a note', async () => {
 
 ## JavaScript tests with the test server
 
-Wrangler's [test server](https://developers.cloudflare.com/workers/testing/test-server/), `createTestHarness`, runs the Worker from Node, for any Node test runner. It runs the build command in your wrangler config first, so a Lua Worker needs nothing more:
+A test server runs the Worker from Node, for any Node test runner. There are two: wrangler's `createTestHarness`, for a project with a wrangler config, and the newer `createTestServer`, for a project that `cf` builds.
+
+### `createTestHarness`
+
+Wrangler's `createTestHarness` runs the build command in your wrangler config first, so a Lua Worker needs nothing more:
 
 ```ts
 // test/api.test.ts
@@ -98,4 +102,57 @@ it('starts with no users', async () => {
 
 `server.getWorker()` gives `getEnv()` for the bindings, `getExport()` for RPC methods and `scheduled()` for Cron Triggers. It also has helpers for D1 migrations, Durable Objects and Workflows. Run the tests from the project's folder, because wrangler runs the build command in the current directory.
 
-[examples/kv](../examples/kv) has Lua tests and Vitest integration tests, and [examples/d1](../examples/d1) has Lua tests. [examples/router](../examples/router) has Lua tests and test server tests. Both run their tests with `npm test`, which runs `workers-lua test && vitest run`.
+### `@cloudflare/test-server`
+
+`createTestServer`, from [`@cloudflare/test-server`](https://developers.cloudflare.com/workers/testing/test-server/), is the test server for projects that the `cf` CLI builds from a `cloudflare.config.ts`. `createTestHarness` reads wrangler configs only, so [move to this one](https://developers.cloudflare.com/workers/testing/test-server/migrate-from-create-test-harness/) when you move the project to `cf`. Cloudflare calls the package experimental, and its API may change in minor versions.
+
+It runs the project's Build Output, `.cloudflare/output`, and builds nothing itself. `cf` has no build command to run either, so point the config's `entrypoint` at what `workers-lua build` writes, and build with both before the tests:
+
+```ts
+// cloudflare.config.ts
+import { bindings, defineConfig, exports } from 'cf/config';
+
+export default defineConfig({
+	worker: {
+		name: 'my-worker',
+		compatibilityDate: '2026-12-01',
+		entrypoint: './build/worker.js',
+		env: { GREETING: bindings.text('Hello') },
+		exports: { Counter: exports.durableObject({ storage: 'sqlite' }) },
+	},
+});
+```
+
+```json
+"scripts": {
+	"build": "workers-lua build && cf build",
+	"test": "node --run build && vitest run"
+}
+```
+
+```ts
+// test/api.test.ts
+import { createTestServer } from '@cloudflare/test-server';
+import { bindings } from 'cf/config';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+
+const server = createTestServer({ workers: [{ projectDir: './' }] });
+beforeAll(() => server.listen());
+afterEach(() => server.reset());
+afterAll(() => server.close());
+
+it('takes a test-only greeting', async () => {
+	await server.update({ workers: [{ projectDir: './', envOverrides: { GREETING: bindings.text('Hi') } }] });
+	const response = await server.fetch('/');
+	expect(await response.text()).toBe('Hi');
+});
+```
+
+What differs from `createTestHarness` for a Lua Worker:
+
+- A test run without a build tests the last build, so keep the build in the `test` script. `cf build` bundles with the project's own `wrangler`, which must be installed.
+- An error the handler raises reaches the test as a 500 response, not as a rejected `fetch`.
+- The Durable Object and Workflow helpers take the name the main module exports the class under, such as `getDurableObjectStorage('Counter', { name: 'visits' })`. A class in the config's `exports` needs no binding: Lua reaches it through `ctx.exports.Counter`.
+- `workers-lua test` and `workers-lua types` read a wrangler config, not a `cloudflare.config.ts`, so a project with only the latter has no Lua tests and no `Env` types from them.
+
+[examples/kv](../examples/kv) has Lua tests and Vitest integration tests, and [examples/d1](../examples/d1) has Lua tests. [examples/router](../examples/router) has Lua tests and `createTestHarness` tests. Each runs its tests with `npm test`, which runs `workers-lua test && vitest run`. [examples/test-server](../examples/test-server) is a `cf` project with `createTestServer` tests.

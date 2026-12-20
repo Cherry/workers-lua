@@ -46,7 +46,7 @@ The docs are in [docs/](docs).
 - [Getting started](docs/getting-started.md), with a list of [examples](examples)
 - [Handlers and exports](docs/handlers.md): fetch and the other handlers, Durable Objects, RPC, entrypoints and Workflows
 - [Types](docs/types.md) for the Lua language server
-- [Testing](docs/testing.md) with `*.test.lua`, the Workers Vitest integration or wrangler's test server
+- [Testing](docs/testing.md) with `*.test.lua`, the Workers Vitest integration or a test server (`createTestHarness` or `@cloudflare/test-server`)
 - [JavaScript values](docs/js-values.md), [the worker module](docs/worker-module.md), [the router](docs/router.md) and [errors](docs/errors.md)
 - [How it works](docs/how-it-works.md), [performance](docs/performance.md) and [limitations](docs/limitations.md)
 

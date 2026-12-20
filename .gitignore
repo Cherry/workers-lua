@@ -12,6 +12,9 @@ wasm
 .wrangler
 .dev.vars
 
+# cf's build output and generated types
+.cloudflare
+
 # workers-lua build output
 examples/*/build
 test/fixtures/*/build

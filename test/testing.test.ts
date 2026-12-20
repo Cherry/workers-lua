@@ -86,39 +86,53 @@ function removeLink(link: string): void {
 	}
 }
 
-// A copy of an example under .cache, with workers-lua linked into its node_modules as npm install would put it, so its
-// npm test runs as in a project of its own (its other dependencies resolve from this repository's node_modules)
-function installExample(name: string): string {
+// Runs npm test in a copy of an example under .cache, with workers-lua linked into its node_modules as npm install would
+// put it, so it runs as in a project of its own. Its other dependencies resolve from this repository's node_modules,
+// but for the packages named, which are linked too. Returns the output, having checked that the tests passed.
+function npmTest(name: string, packages: string[] = []): string {
 	const dir = path.join(root, '.cache', 'example-tests', name);
-	const link = path.join(dir, 'node_modules', 'workers-lua');
-	if (fs.existsSync(link)) {
-		// removed before the copy, so the removal can't follow the link into this repository
-		removeLink(link);
+	const links = new Map([['workers-lua', root], ...packages.map(dependency => [dependency, path.join(root, 'node_modules', dependency)] as const)]);
+	function unlink(): void {
+		for (const dependency of links.keys()) {
+			const link = path.join(dir, 'node_modules', dependency);
+			if (fs.existsSync(link)) {
+				removeLink(link);
+			}
+		}
 	}
+	// links an earlier run left are removed before the directory, so its removal can't follow one into this repository
+	unlink();
 	fs.rmSync(dir, { recursive: true, force: true });
 	const source = path.join(root, 'examples', name);
-	fs.cpSync(source, dir, { recursive: true, filter: file => !/[/\\](?:build|node_modules|\.wrangler)$/.test(file) });
+	fs.cpSync(source, dir, { recursive: true, filter: file => !/[/\\](?:build|node_modules|\.wrangler|\.cloudflare)$/.test(file) });
 	fs.mkdirSync(path.join(dir, 'node_modules', '.bin'), { recursive: true });
-	fs.symlinkSync(root, link, 'junction');
+	for (const [dependency, target] of links) {
+		fs.symlinkSync(target, path.join(dir, 'node_modules', dependency), 'junction');
+	}
 	const cli = path.join(root, 'dist', 'cli.js');
 	fs.writeFileSync(path.join(dir, 'node_modules', '.bin', 'workers-lua'), `#!/bin/sh\nexec node "${cli.replaceAll('\\', '/')}" "$@"\n`, { mode: 0o755 });
 	fs.writeFileSync(path.join(dir, 'node_modules', '.bin', 'workers-lua.cmd'), `@node "${cli}" %*\r\n`);
-	return dir;
+	try {
+		const env = { ...process.env, WRANGLER_SEND_METRICS: 'false', DO_NOT_TRACK: '1' };
+		const result = spawnSync('npm test', { cwd: dir, shell: true, encoding: 'utf8', env });
+		// without colours, which CI turns on
+		const output = stripVTControlCharacters(`${result.stdout}\n${result.stderr}`);
+		expect(result.status, output).toBe(0);
+		expect(output).toMatch(/Tests\s+\d+ passed/);
+		return output;
+	} finally {
+		unlink();
+	}
 }
 
 describe('the examples\' own tests', () => {
 	// kv tests with @cloudflare/vitest-plugin, router with wrangler's test server; both have Lua tests too
 	it.each(['kv', 'router'])('%s passes npm test', (name) => {
-		const dir = installExample(name);
-		try {
-			const result = spawnSync('npm test', { cwd: dir, shell: true, encoding: 'utf8' });
-			// without colours, which CI turns on
-			const output = stripVTControlCharacters(`${result.stdout}\n${result.stderr}`);
-			expect(result.status, output).toBe(0);
-			expect(output).toMatch(/\d+ passed, 0 failed/);
-			expect(output).toMatch(/Tests\s+\d+ passed/);
-		} finally {
-			removeLink(path.join(dir, 'node_modules', 'workers-lua'));
-		}
+		expect(npmTest(name)).toMatch(/\d+ passed, 0 failed/);
+	}, 180000);
+
+	// cf builds with the project's own wrangler, and stops when it isn't installed there
+	it('test-server passes npm test, running what cf builds with @cloudflare/test-server', () => {
+		expect(npmTest('test-server', ['wrangler'])).toContain('Delegating to Wrangler');
 	}, 180000);
 });

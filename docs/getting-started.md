@@ -46,3 +46,4 @@ See [examples/hello](../examples/hello) for a Worker with a router, middleware, 
 | [email](../examples/email) | receiving, replying to and sending email |
 | [tcp-socket](../examples/tcp-socket) | TCP sockets, outbound and inbound |
 | [static-assets](../examples/static-assets) | a single-page app from static assets, with its API in Lua |
+| [test-server](../examples/test-server) | a project that `cf` builds from a `cloudflare.config.ts`, tested with `@cloudflare/test-server` |
