@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
@@ -111,7 +112,8 @@ describe('the examples\' own tests', () => {
 		const dir = installExample(name);
 		try {
 			const result = spawnSync('npm test', { cwd: dir, shell: true, encoding: 'utf8' });
-			const output = `${result.stdout}\n${result.stderr}`;
+			// without colours, which CI turns on
+			const output = stripVTControlCharacters(`${result.stdout}\n${result.stderr}`);
 			expect(result.status, output).toBe(0);
 			expect(output).toMatch(/\d+ passed, 0 failed/);
 			expect(output).toMatch(/Tests\s+\d+ passed/);

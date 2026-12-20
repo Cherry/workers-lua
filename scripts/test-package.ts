@@ -23,11 +23,12 @@ fs.mkdirSync(project, { recursive: true });
 fs.copyFileSync(path.join(root, '.npmrc'), path.join(project, '.npmrc'));
 fs.writeFileSync(path.join(project, 'package.json'), `${JSON.stringify({ name: 'package-test', private: true, type: 'module' }, null, '\t')}\n`);
 
-const [packed] = JSON.parse(run(`npm pack --json --ignore-scripts --pack-destination "${project}"`, root)) as [{ filename: string; }];
+const { name, version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as { name: string; version: string; };
+run(`npm pack --ignore-scripts --pack-destination "${project}"`, root);
 // the wrangler this repository tests with, so the result doesn't depend on the latest release
 const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8')) as { packages: Record<string, { version: string; }>; };
 const wrangler = lock.packages['node_modules/wrangler']?.version ?? 'latest';
-run(`npm install --save-dev ./${packed.filename} wrangler@${wrangler}`);
+run(`npm install --save-dev ./${name}-${version}.tgz wrangler@${wrangler}`);
 
 run('npx workers-lua init');
 const tests = run('npx workers-lua test');

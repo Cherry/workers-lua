@@ -29,6 +29,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --run lint
+      # bench/vm.ts imports the built runtime
+      - run: node --run build
       - run: node --run check-types
       # Fails when .github/workflows/actions.lock is missing a dependency or a locked commit is rejected
       - name: Verify actions lockfile
