@@ -11,6 +11,8 @@ A method that returns a promise in JavaScript is typed as the value Lua gets aft
 
 Each build writes `build/types/env.lua`, the same idea as `wrangler types`. It holds an `Env` class with a field for each binding, var and secret in your wrangler config and `.dev.vars`, across all environments and their `previews` blocks. Only the names are written, never the values.
 
+A binding of a kind that has no types here yet is a `JsObject`, which you can index and call as you like.
+
 To write it without building, in a project you've just cloned for example, run `npx workers-lua types`.
 
 The `.luarc.json` that `init` writes points LuaLS at both sets of types:

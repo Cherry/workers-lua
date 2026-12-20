@@ -5,7 +5,7 @@ import path from 'node:path';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseToml } from 'smol-toml';
 
-interface Binding {
+export interface Binding {
 	binding?: string;
 }
 
@@ -42,8 +42,11 @@ export interface WranglerConfig {
 	browser?: Binding;
 	images?: Binding;
 	version_metadata?: Binding;
+	unsafe?: { bindings?: Named[]; };
 	env?: Record<string, WranglerConfig>;
 	previews?: WranglerConfig;
+	// every other key wrangler accepts, some of them kinds of binding this file has no name for
+	[key: string]: unknown;
 }
 
 const WRANGLER_CONFIGS = ['wrangler.jsonc', 'wrangler.json', 'wrangler.toml'];

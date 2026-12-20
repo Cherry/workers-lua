@@ -5,7 +5,7 @@ import path from 'node:path';
 import { findConfig, readConfig, sections } from './config.js';
 
 import type { BuildOptions } from './build.js';
-import type { WranglerConfig } from './config.js';
+import type { Binding, WranglerConfig } from './config.js';
 
 // Bindings listed under these keys, each with a binding name
 const LISTS = {
@@ -31,6 +31,9 @@ const SINGLES = {
 	images: 'ImagesBinding',
 	version_metadata: 'WorkerVersionMetadata',
 } as const;
+
+// Keys that hold no binding named by a binding field, whatever their values look like
+const NOT_BINDINGS = new Set(['vars', 'env', 'previews']);
 
 const IDENTIFIER = /^[A-Z_]\w*$/i;
 // A string var is typed as its value, as wrangler types does, when it can be written as a LuaLS literal
@@ -83,6 +86,23 @@ function sectionBindings(section: WranglerConfig): [string, string][] {
 	for (const { name } of section.ratelimits ?? []) {
 		if (name) {
 			found.push([name, 'RateLimit']);
+		}
+	}
+	for (const { name } of section.unsafe?.bindings ?? []) {
+		if (name) {
+			found.push([name, 'JsObject']);
+		}
+	}
+	// wrangler gains kinds of binding faster than this file: one it doesn't know is still on env, as some JavaScript object
+	for (const [key, value] of Object.entries(section)) {
+		if (key in LISTS || key in SINGLES || NOT_BINDINGS.has(key)) {
+			continue;
+		}
+		for (const entry of Array.isArray(value) ? value : [value]) {
+			const binding = (entry as Binding | null)?.binding;
+			if (typeof binding === 'string' && binding) {
+				found.push([binding, 'JsObject']);
+			}
 		}
 	}
 	for (const [name, value] of Object.entries(section.vars ?? {})) {

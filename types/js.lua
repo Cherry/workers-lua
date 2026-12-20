@@ -36,6 +36,7 @@ function Console.debug(...) end
 ---@field Headers JsObject
 ---@field Request JsObject
 ---@field Response JsObject
+---@field HTMLRewriter JsObject
 ---@field FormData JsObject
 ---@field Blob JsObject
 ---@field File JsObject

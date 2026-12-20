@@ -368,6 +368,180 @@ function Socket:close() end
 ---@return Socket
 function Socket:startTls() end
 
+---@class HTMLRewriterContentOptions
+---@field html? boolean content is HTML, not text to escape
+
+---@class HTMLRewriterElement
+---@field tagName string
+---@field attributes JsObject an iterator of { name, value } pairs
+---@field removed boolean
+---@field namespaceURI string
+local HTMLRewriterElement = {}
+
+---@param name string
+---@return string?
+function HTMLRewriterElement:getAttribute(name) end
+
+---@param name string
+---@return boolean
+function HTMLRewriterElement:hasAttribute(name) end
+
+---@param name string
+---@param value string
+---@return HTMLRewriterElement
+function HTMLRewriterElement:setAttribute(name, value) end
+
+---@param name string
+---@return HTMLRewriterElement
+function HTMLRewriterElement:removeAttribute(name) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterElement
+function HTMLRewriterElement:before(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterElement
+function HTMLRewriterElement:after(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterElement
+function HTMLRewriterElement:prepend(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterElement
+function HTMLRewriterElement:append(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterElement
+function HTMLRewriterElement:replace(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterElement
+function HTMLRewriterElement:setInnerContent(content, options) end
+
+---@return HTMLRewriterElement
+function HTMLRewriterElement:remove() end
+
+---@return HTMLRewriterElement
+function HTMLRewriterElement:removeAndKeepContent() end
+
+---@param handler fun(tag: HTMLRewriterEndTag)
+function HTMLRewriterElement:onEndTag(handler) end
+
+---@class HTMLRewriterEndTag
+---@field name string
+local HTMLRewriterEndTag = {}
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterEndTag
+function HTMLRewriterEndTag:before(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterEndTag
+function HTMLRewriterEndTag:after(content, options) end
+
+---@return HTMLRewriterEndTag
+function HTMLRewriterEndTag:remove() end
+
+---A piece of a text node: one node may arrive as several, the last with lastInTextNode set and an empty text.
+---@class HTMLRewriterText
+---@field text string
+---@field lastInTextNode boolean
+---@field removed boolean
+local HTMLRewriterText = {}
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterText
+function HTMLRewriterText:before(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterText
+function HTMLRewriterText:after(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterText
+function HTMLRewriterText:replace(content, options) end
+
+---@return HTMLRewriterText
+function HTMLRewriterText:remove() end
+
+---@class HTMLRewriterComment
+---@field text string
+---@field removed boolean
+local HTMLRewriterComment = {}
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterComment
+function HTMLRewriterComment:before(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterComment
+function HTMLRewriterComment:after(content, options) end
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterComment
+function HTMLRewriterComment:replace(content, options) end
+
+---@return HTMLRewriterComment
+function HTMLRewriterComment:remove() end
+
+---@class HTMLRewriterDoctype
+---@field name? string
+---@field publicId? string
+---@field systemId? string
+
+---@class HTMLRewriterDocumentEnd
+local HTMLRewriterDocumentEnd = {}
+
+---@param content string
+---@param options? HTMLRewriterContentOptions
+---@return HTMLRewriterDocumentEnd
+function HTMLRewriterDocumentEnd:append(content, options) end
+
+---A handler may wait, on a fetch or a binding, and the document streams on when it returns.
+---@class HTMLRewriterElementHandlers
+---@field element? fun(element: HTMLRewriterElement)
+---@field comments? fun(comment: HTMLRewriterComment)
+---@field text? fun(text: HTMLRewriterText)
+
+---The end handler's key is written ['end'], as end is a Lua keyword.
+---@class HTMLRewriterDocumentHandlers
+---@field doctype? fun(doctype: HTMLRewriterDoctype)
+---@field comments? fun(comment: HTMLRewriterComment)
+---@field text? fun(text: HTMLRewriterText)
+---@field ["end"]? fun(document: HTMLRewriterDocumentEnd)
+
+---js.new(js.global.HTMLRewriter): changes a response's HTML as it streams, by CSS selector.
+---@class HTMLRewriter
+local HTMLRewriter = {}
+
+---@param selector string
+---@param handlers HTMLRewriterElementHandlers
+---@return HTMLRewriter
+function HTMLRewriter:on(selector, handlers) end
+
+---@param handlers HTMLRewriterDocumentHandlers
+---@return HTMLRewriter
+function HTMLRewriter:onDocument(handlers) end
+
+---@param response Response
+---@return Response
+function HTMLRewriter:transform(response) end
+
 ---@class ExecutionContext
 ---@field props table
 local ExecutionContext = {}
