@@ -122,6 +122,8 @@
 		"wrangler": "4.173.1"
 	},
 	"dependencies": {
+		"esbuild": "0.28.2",
+		"import-meta-resolve": "4.2.0",
 		"jsonc-parser": "3.3.1",
 		"smol-toml": "1.9.1"
 	}

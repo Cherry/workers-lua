@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { resolve } from 'import-meta-resolve';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { parse as parseToml } from 'smol-toml';
 
@@ -90,7 +91,7 @@ interface CloudflareConfigModule {
 	convertToWranglerConfig(config: ParsedCloudflareConfig): WranglerConfig;
 }
 
-const CONFIG_FILES = ['cloudflare.config.ts', 'wrangler.jsonc', 'wrangler.json', 'wrangler.toml'];
+export const CONFIG_FILES = ['cloudflare.config.ts', 'wrangler.jsonc', 'wrangler.json', 'wrangler.toml'];
 
 /** Whether file is a TypeScript/JavaScript cf config (such as cloudflare.config.ts). */
 export function isCloudflareConfig(file: string): boolean {
@@ -114,24 +115,13 @@ export function readConfig(file: string): WranglerConfig {
 }
 
 function findPackageEntry(startDir: string, pkgName: string): string | undefined {
-	let dir = path.resolve(startDir);
-	for (;;) {
-		const pkgDir = path.join(dir, 'node_modules', ...pkgName.split('/'));
-		const pkgJsonPath = path.join(pkgDir, 'package.json');
-		if (fs.existsSync(pkgJsonPath)) {
-			const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
-				main?: string;
-				exports?: Record<string, string | { import?: string; default?: string; }>;
-			};
-			const dot = pkg.exports?.['.'];
-			const entry = typeof dot === 'string' ? dot : (dot?.import ?? dot?.default ?? pkg.main ?? 'index.js');
-			return path.resolve(pkgDir, entry);
+	try {
+		return resolve(pkgName, pathToFileURL(path.join(startDir, 'package.json')).href);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== 'ERR_MODULE_NOT_FOUND') {
+			throw error;
 		}
-		const parent = path.dirname(dir);
-		if (parent === dir) {
-			return undefined;
-		}
-		dir = parent;
+		return undefined;
 	}
 }
 
@@ -161,7 +151,7 @@ export async function loadConfig(file: string, options: { root?: string; mode?: 
 	}
 	const roots = [options.root ?? path.dirname(file), path.dirname(file)];
 	const pkgFile = resolveCloudflareConfigPackage(roots);
-	const cfConfig = await import(pathToFileURL(pkgFile).href) as CloudflareConfigModule;
+	const cfConfig = await import(pkgFile) as CloudflareConfigModule;
 	const { config: parsed } = await cfConfig.loadAndParseConfig(file, { isPreview: false, mode: options.mode });
 	const config = cfConfig.convertToWranglerConfig(parsed);
 	return { file, format: 'cf', config, parsed };

@@ -43,6 +43,10 @@ npx workers-lua init --cf
 
 `workers-lua build`, `workers-lua types`, and `workers-lua test` all read `cloudflare.config.ts` directly (including function configs with `--mode <name>`).
 
+Only run these commands in trusted projects. Loading a JavaScript or TypeScript config executes project code with your Node.js process's permissions, including when generating types.
+
+If you use the JavaScript API, **both `build()` and `types()` now return promises**, including for Wrangler projects. Update callers to use `const result = await build()` and `const file = await types()`. The Vite plugin uses Vite's mode unless you pass an explicit `luaWorker({ mode })` option.
+
 Since `cloudflare.config.ts` has no custom build hook, there are two ways to run `cf dev` and `cf build`:
 
 - **With Vite (`@cloudflare/vite-plugin`):** Add `luaWorker()` from `workers-lua/vite` before `cloudflare()` in `vite.config.ts`. `cf dev`, `cf build`, and `cf deploy` then rebuild and reload Lua automatically:

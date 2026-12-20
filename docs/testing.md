@@ -190,6 +190,10 @@ What differs from `createTestHarness` for a Lua Worker:
 - A class in the config's `exports` needs no binding. Lua reaches it through `ctx.exports.Counter`, which `build/types/env.lua` types for LuaLS.
 - `workers-lua test` and `workers-lua types` also read `cloudflare.config.ts` directly (with `--mode <name>` if needed), so Lua tests and generated `Env`/`Exports` types work in `cf` projects too.
 
+With a cf config, `workers-lua test --mode staging` uses `.dev.vars.staging` in place of `.dev.vars` when present. If neither exists, it merges `.env`, `.env.local`, `.env.staging`, and `.env.staging.local` in that order. Later files override earlier values.
+
+For one D1 binding, the cf test runner applies SQL files from `migrations/` beside the config. If multiple databases need migrations, use a Wrangler config with a separate `migrations_dir` for each binding.
+
 ## Examples
 
 Each of these runs its tests with `npm test`:

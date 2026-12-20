@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { writeCompiled } from './aot/index.js';
 import {
+	CONFIG_FILES,
 	durableObjectClasses,
 	findConfig,
 	loadConfig,
@@ -15,6 +16,7 @@ import { snapshotRuntime } from './runtime/worker.js';
 import { writeEnvTypes } from './types.js';
 
 import type { Kernel } from './aot/index.js';
+import type { LoadedConfig } from './config.js';
 
 export interface BuildOptions {
 	/** The project directory, holding cloudflare.config.ts or a wrangler config. Defaults to the current directory. */
@@ -260,14 +262,13 @@ function packagesModule(packages: string[]): string {
 	return lines.join('\n');
 }
 
-export async function build(options: BuildOptions = {}): Promise<BuildResult> {
+export function buildWithConfig(options: BuildOptions, loaded?: LoadedConfig): BuildResult {
 	const root = path.resolve(options.root ?? '.');
+	const configFile = loaded?.file;
 	const srcDir = path.resolve(root, options.src ?? 'src');
 	const main = options.main ?? 'main';
 	const outFile = path.resolve(root, options.outDir ?? 'build', 'worker.js');
 	const imports = options.imports ?? { runtime: 'workers-lua/runtime', wasm: 'workers-lua/lua.wasm' };
-	const configFile = findConfig(root, options.config);
-	const loaded = configFile ? await loadConfig(configFile, { root, mode: options.mode }) : undefined;
 	const config = loaded?.config ?? {};
 	const configLabel = loaded?.format === 'cf' ? path.basename(loaded.file) : 'the wrangler config';
 	// first, so an editor has the env's types while the sources don't build yet; a test build's copy would clash with them
@@ -410,6 +411,13 @@ export async function build(options: BuildOptions = {}): Promise<BuildResult> {
 	return { outFile, dataFile, snapshot: snapshot !== undefined, wasmFile: runtimeWasmFile, modules: Object.keys(modules), classes, methods, warning, kernelsFile: aot.kernelsFile, kernels: aot.kernels, packages, packagesFile: packages.length > 0 ? packagesFile : undefined, typesFile };
 }
 
+export async function build(options: BuildOptions = {}): Promise<BuildResult> {
+	const root = path.resolve(options.root ?? '.');
+	const configFile = findConfig(root, options.config);
+	const loaded = configFile ? await loadConfig(configFile, { root, mode: options.mode }) : undefined;
+	return buildWithConfig(options, loaded);
+}
+
 export interface WatchCallbacks {
 	onBuild?: (result: BuildResult) => void;
 	onError?: (error: unknown) => void;
@@ -427,12 +435,13 @@ export async function watchBuild(options: BuildOptions = {}, callbacks: WatchCal
 	const root = path.resolve(options.root ?? '.');
 	const srcDir = path.resolve(root, options.src ?? 'src');
 	const configFile = findConfig(root, options.config);
-	const configName = configFile ? path.basename(configFile) : undefined;
-	const configDir = configFile ? path.dirname(configFile) : undefined;
+	const configNames = options.config && configFile ? [path.basename(configFile)] : CONFIG_FILES;
+	const configDir = configFile ? path.dirname(configFile) : root;
 
 	const run = async () => {
 		try {
-			callbacks.onBuild?.(await build(options));
+			const result = await build(options);
+			callbacks.onBuild?.(result);
 		} catch (error) {
 			callbacks.onError?.(error);
 		}
@@ -459,9 +468,9 @@ export async function watchBuild(options: BuildOptions = {}, callbacks: WatchCal
 			}
 		}));
 	}
-	if (configDir && configName && fs.existsSync(configDir)) {
+	if (fs.existsSync(configDir)) {
 		watchers.push(fs.watch(configDir, (_event, filename) => {
-			if (!filename || filename === configName) {
+			if (!filename || configNames.includes(filename)) {
 				trigger();
 			}
 		}));

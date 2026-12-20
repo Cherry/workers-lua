@@ -323,6 +323,16 @@ describe('build', () => {
 });
 
 describe('watchBuild', () => {
+	it('builds without callbacks', async () => {
+		const root = project({ 'src/main.lua': 'return { one = function() end }' });
+		const handle = await watchBuild({ root, aot: false, snapshot: false });
+		try {
+			expect(fs.existsSync(path.join(root, 'build', 'worker.js'))).toBe(true);
+		} finally {
+			handle.close();
+		}
+	});
+
 	it('rebuilds on Lua and config edits and recovers from errors', async () => {
 		const root = project({
 			'src/main.lua': 'return { one = function() end }',

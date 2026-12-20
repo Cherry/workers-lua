@@ -112,11 +112,13 @@ describe('workers-lua test', () => {
 			'\t},',
 			'}));',
 		].join('\n'));
-		fs.writeFileSync(path.join(dir, '.env'), '# comment\nexport SECRET="top=secret"\n');
+		fs.writeFileSync(path.join(dir, '.dev.vars'), 'SECRET=base\n');
+		fs.writeFileSync(path.join(dir, '.dev.vars.staging'), '# comment\nexport SECRET="top=secret"\n');
 		fs.writeFileSync(path.join(dir, 'migrations', '0001_init.sql'), [
 			'-- create items',
 			'/* block comment; with semicolon */',
 			'CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);',
+			'CREATE TRIGGER audit AFTER INSERT ON items BEGIN SELECT CASE WHEN NEW.id > 0 THEN 1 END; SELECT 2; END;',
 			'INSERT INTO items (name) VALUES (\'it\'\'s;lua\');',
 		].join('\n'));
 		fs.writeFileSync(path.join(dir, 'src', 'main.lua'), [
@@ -152,6 +154,13 @@ describe('workers-lua test', () => {
 		try {
 			const { results } = await runTests({ root: dir, mode: 'staging', filter: 'exports' });
 			expect(results).toEqual([expect.objectContaining({ file: 'test/main.test.lua', name: 'reaches bindings, exports, npm and D1', ok: true })]);
+
+			fs.rmSync(path.join(dir, '.dev.vars'));
+			fs.rmSync(path.join(dir, '.dev.vars.staging'));
+			fs.writeFileSync(path.join(dir, '.env'), 'SECRET=base');
+			fs.writeFileSync(path.join(dir, '.env.staging.local'), 'SECRET="top=secret" # local override');
+			const rerun = await runTests({ root: dir, mode: 'staging', filter: 'exports' });
+			expect(rerun.results).toEqual(results);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}

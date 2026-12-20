@@ -89,8 +89,8 @@ describe('workers-lua/vite', () => {
 				'}));',
 			].join('\n'),
 		}, path.join(repoRoot, '.cache'));
-		const plugin = luaWorker({ root: 'worker', mode: 'preview', aot: false, snapshot: false });
-		await plugin.configResolved({ root: outer });
+		const plugin = luaWorker({ root: 'worker', aot: false, snapshot: false });
+		await plugin.configResolved({ root: outer, mode: 'preview' });
 		expect(fs.readFileSync(path.join(outer, 'worker', 'build', 'worker.js'), 'utf8')).toContain('["hello"]');
 		expect(fs.readFileSync(path.join(outer, 'worker', 'build', 'types', 'env.lua'), 'utf8')).toContain('---@field STAGE "preview"');
 	});
@@ -209,8 +209,11 @@ describe('workers-lua/vite', () => {
 		});
 
 		fs.writeFileSync(path.join(root, 'src', 'main.lua'), 'local function cube(n) return n * n * n end\nreturn { cube = cube }');
-		onWatcher.emit('change', path.join(root, 'src', 'main.lua'));
+		for (let i = 0; i < 5; i++) {
+			onWatcher.emit('change', path.join(root, 'src', 'main.lua'));
+		}
 		expect(await rerunCalled.promise).toEqual({ specs, all: true });
+		expect(invalidated.filter(file => file === 'worker.js')).toHaveLength(1);
 		expect(invalidated).toEqual(expect.arrayContaining(['worker.js', 'modules.bin', 'kernels.wasm']));
 	});
 

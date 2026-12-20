@@ -3,7 +3,7 @@
 import path from 'node:path';
 
 import { build } from './build.js';
-import { findConfig } from './config.js';
+import { CONFIG_FILES, findConfig } from './config.js';
 
 import type { BuildOptions, BuildResult } from './build.js';
 
@@ -30,7 +30,7 @@ export interface LuaWorkerContext {
 
 export interface LuaWorkerPlugin {
 	name: string;
-	configResolved(config: { root: string; }): Promise<void>;
+	configResolved(config: { root: string; mode?: string; }): Promise<void>;
 	configureServer(server: ViteDevServer): void;
 	configureVitest(context: LuaWorkerContext): void;
 }
@@ -52,17 +52,28 @@ function isSourceOrConfig(file: string, src: string, configFile?: string): boole
  */
 export function luaWorker(options: BuildOptions = {}): LuaWorkerPlugin {
 	let root = path.resolve(options.root ?? '.');
+	let mode = options.mode;
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	let queue = Promise.resolve();
+	let queued = false;
 
 	function enqueueRebuild(onBuilt?: (built: BuildResult) => void): void {
-		queue = queue.then(async () => {
-			try {
-				const built = await build({ ...options, root });
-				onBuilt?.(built);
-			} catch (error) {
-				console.error(`workers-lua: ${error instanceof Error ? error.message : String(error)}`);
+		clearTimeout(timer);
+		timer = setTimeout(() => {
+			if (queued) {
+				return;
 			}
-		});
+			queued = true;
+			queue = queue.then(async () => {
+				queued = false;
+				try {
+					const built = await build({ ...options, root, mode });
+					onBuilt?.(built);
+				} catch (error) {
+					console.error(`workers-lua: ${error instanceof Error ? error.message : String(error)}`);
+				}
+			});
+		}, 50);
 	}
 
 	function watchSources(watcher: ViteWatcher, onBuilt?: (built: BuildResult) => void): void {
@@ -70,7 +81,8 @@ export function luaWorker(options: BuildOptions = {}): LuaWorkerPlugin {
 		const configFile = findConfig(root, options.config);
 		watcher.add(configFile ? [src, configFile] : src);
 		const onEvent = (file: string) => {
-			if (!isSourceOrConfig(file, src, configFile)) {
+			const autoConfig = !options.config && CONFIG_FILES.includes(path.relative(root, path.resolve(file)));
+			if (!autoConfig && !isSourceOrConfig(file, src, configFile)) {
 				return;
 			}
 			enqueueRebuild(onBuilt);
@@ -83,8 +95,9 @@ export function luaWorker(options: BuildOptions = {}): LuaWorkerPlugin {
 	return {
 		name: 'workers-lua',
 		async configResolved(config) {
+			mode = options.mode ?? config.mode;
 			root = path.resolve(config.root, options.root ?? '.');
-			await build({ ...options, root });
+			await build({ ...options, root, mode });
 		},
 		configureServer(server) {
 			watchSources(server.watcher);
