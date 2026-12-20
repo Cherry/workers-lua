@@ -1,0 +1,113 @@
+// Checks that functions with loops, compiled by src/aot/baseline.ts, give the interpreter's results.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+	afterEach,
+	describe,
+	expect,
+	it,
+} from 'vitest';
+
+import { build } from '../src/build.js';
+import { LuaVM } from '../src/runtime/lua-vm.js';
+import { createWorker } from '../src/runtime/worker.js';
+import { wasm } from './helpers.js';
+
+import type { BuildResult } from '../src/build.js';
+
+const fixture = path.resolve(import.meta.dirname, 'fixtures', 'baseline');
+const dirs: string[] = [];
+
+function project(main: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workers-lua-'));
+	dirs.push(dir);
+	fs.mkdirSync(path.join(dir, 'src'));
+	fs.writeFileSync(path.join(dir, 'src', 'main.lua'), main);
+	return dir;
+}
+
+afterEach(() => {
+	for (const dir of dirs.splice(0)) {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+/** The bytecode of each module, as the built worker.js reads it from modules.bin. */
+function bytecode(result: BuildResult): Map<string, Uint8Array> {
+	const source = fs.readFileSync(result.outFile, 'utf8');
+	const index = JSON.parse(/const index = (\{[^}]*\});/.exec(source)?.[1] ?? '{}') as Record<string, [number, number]>;
+	const bin = fs.readFileSync(result.dataFile);
+	return new Map(Object.entries(index).map(([name, [offset, length]]) => [name, bin.subarray(offset, offset + length)]));
+}
+
+type Exports = Record<string, ((...args: unknown[]) => unknown) | undefined>;
+
+// in the runtime the build linked compiled functions into, or the plain one
+function load(modules: Map<string, Uint8Array>, result?: BuildResult): { vm: LuaVM; main: Exports; } {
+	const runtime = result ? new WebAssembly.Module(fs.readFileSync(result.wasmFile)) : wasm;
+	const vm = new LuaVM(runtime, { kernels: result?.kernelsFile ? new WebAssembly.Module(fs.readFileSync(result.kernelsFile)) : undefined });
+	for (const [name, chunk] of modules) {
+		vm.preload(name, chunk);
+	}
+	const main = vm.global('require')?.('main') as Exports;
+	return { vm, main };
+}
+
+describe('compiled functions', () => {
+	it('give the interpreter\'s results for every operation, metamethod, call, yield and error', () => {
+		const result = build({ root: fixture, snapshot: false });
+		expect(path.basename(result.wasmFile)).toBe('lua-core.wasm');
+		expect(path.dirname(result.wasmFile)).toBe(path.join(fixture, 'build'));
+		const modules = bytecode(result);
+		const interpreted = load(modules).main.run?.();
+		const compiled = load(modules, result);
+		const output = compiled.main.run?.();
+		expect(String(output)).not.toContain('E: ');
+		// compare line by line so a failure shows the value that differs
+		expect(String(output).split('\n')).toEqual(String(interpreted).split('\n'));
+		expect(compiled.vm.compiledRuns()).toBeGreaterThan(1000);
+	}, 60000);
+
+	it('run in a Worker started from a snapshot, through requests that await', async () => {
+		const root = project(`
+			local worker = require('worker')
+			return {
+				fetch = function(_, env)
+					local parts = {}
+					for i = 1, 5 do
+						parts[#parts + 1] = env.KV:get('k' .. i) .. ':' .. i
+					end
+					return worker.Response.text(table.concat(parts, ','))
+				end,
+			}
+		`);
+		const result = build({ root });
+		expect(result.snapshot).toBe(true);
+		expect(fs.readFileSync(result.outFile, 'utf8')).toContain('import wasm from "./lua-core.wasm";');
+		const worker = createWorker({
+			wasm: new WebAssembly.Module(fs.readFileSync(result.wasmFile)),
+			snapshot: new Uint8Array(fs.readFileSync(result.dataFile)),
+			main: 'main',
+		});
+		const env = { KV: { get: async (key: string) => `v${key}` } };
+		const response = await worker.handlers.fetch(new Request('http://localhost/'), env, {});
+		expect(await response.text()).toBe('vk1:1,vk2:2,vk3:3,vk4:4,vk5:5');
+	}, 30000);
+
+	it('leave out main chunks and functions without loops', () => {
+		const root = project(`
+			local t = {}
+			for i = 1, 3 do t[i] = i end
+			local function plain(s) return s .. '!' end
+			return { plain = plain, looped = function(s) for _ = 1, 2 do s = s .. '?' end return s end }
+		`);
+		const result = build({ root, snapshot: false });
+		const { vm, main } = load(bytecode(result), result);
+		expect(main.plain?.('a')).toBe('a!');
+		expect(vm.compiledRuns()).toBe(0);
+		expect(main.looped?.('a')).toBe('a??');
+		expect(vm.compiledRuns()).toBe(1);
+	}, 30000);
+});

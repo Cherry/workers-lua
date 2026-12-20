@@ -1,0 +1,27 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "durable-objects-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "ROOMS",
+				"class_name": "Room"
+			}
+		]
+	},
+	"migrations": [
+		{
+			// SQLite-backed, for ctx.storage.sql
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"Room"
+			]
+		}
+	]
+}

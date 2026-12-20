@@ -1,0 +1,38 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "hello-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		// generates build/worker.js from src/, and wrangler dev runs it again when src/ changes
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"vars": {
+		"GREETING_FROM": "Lua"
+	},
+	"services": [
+		{
+			// this Worker's own Greeter entrypoint, as another Worker would bind to it
+			"binding": "GREETER",
+			"service": "hello-lua",
+			"entrypoint": "Greeter"
+		}
+	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "COUNTER",
+				"class_name": "Counter"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"Counter"
+			]
+		}
+	]
+}

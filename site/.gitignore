@@ -1,0 +1,6 @@
+node_modules
+build
+.wrangler
+# copied from ../docs and ../examples by scripts/copy-content.ts
+public/docs
+public/examples

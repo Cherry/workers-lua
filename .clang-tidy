@@ -1,0 +1,19 @@
+# clang-tidy's bug-prone checks for csrc/, less those that flag the deliberate idioms of musl's and Lua's C:
+# signed-bitwise, macro-parentheses and narrowing-conversions for their bit tricks and macros, branch-clone for
+# va_arg branches that differ only by type, signed-char-misuse for format characters compared with ASCII, and
+# assignment-in-if-condition, reserved-identifier and easily-swappable-parameters for C's own conventions.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-assignment-in-if-condition,
+  -bugprone-branch-clone,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-macro-parentheses,
+  -bugprone-narrowing-conversions,
+  -bugprone-reserved-identifier,
+  -bugprone-signed-bitwise,
+  -bugprone-signed-char-misuse,
+  misc-redundant-expression,
+WarningsAsErrors: '*'
+# only csrc's own headers; Lua's are checked upstream
+HeaderFilterRegex: 'csrc[/\\]'

@@ -1,0 +1,21 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "tcp-socket-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"vars": {
+		"ECHO_HOST": "tcpbin.com",
+		"ECHO_PORT": "4242"
+	},
+	// the connect handler answers TCP connections to this port; try it with: nc localhost 5555
+	"connect": [
+		{
+			"protocol": "tcp",
+			"port": 5555
+		}
+	]
+}

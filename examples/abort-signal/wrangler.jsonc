@@ -1,0 +1,15 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "abort-signal-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"vars": {
+		"UPSTREAM": "https://api.example.com",
+		// comma-separated: /mirrors/ asks all of them and answers with the fastest
+		"MIRRORS": "https://eu.mirror.example.com,https://us.mirror.example.com"
+	}
+}

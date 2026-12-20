@@ -1,0 +1,118 @@
+{
+	"name": "workers-lua",
+	"version": "0.0.0-semantically-released",
+	"description": "Write Cloudflare Workers in Lua: Lua 5.5 compiled to WebAssembly, with the whole Workers API available from Lua",
+	"keywords": [
+		"lua",
+		"types",
+		"cloudflare",
+		"cloudflare-workers",
+		"workers",
+		"webassembly",
+		"wasm",
+		"wrangler"
+	],
+	"homepage": "https://workers-lua.jross.dev",
+	"bugs": {
+		"url": "https://github.com/Cherry/workers-lua/issues"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Cherry/workers-lua.git"
+	},
+	"license": "MIT",
+	"author": "James Ross <james@jross.me>",
+	"type": "module",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./runtime": {
+			"types": "./dist/runtime/index.d.ts",
+			"default": "./dist/runtime/index.js"
+		},
+		"./vitest": {
+			"types": "./dist/vitest.d.ts",
+			"default": "./dist/vitest.js"
+		},
+		"./lua.wasm": "./wasm/lua.wasm",
+		"./lua-core.wasm": "./wasm/lua-core.wasm"
+	},
+	"bin": {
+		"workers-lua": "dist/cli.js"
+	},
+	"files": [
+		"dist",
+		"lua",
+		"types",
+		"wasm",
+		"THIRD_PARTY_NOTICES.txt"
+	],
+	"scripts": {
+		"build": "tsdown",
+		"build:wasm": "node scripts/build-wasm.ts",
+		"check-types": "tsc -p tsconfig.json",
+		"check-types:lua": "node scripts/check-lua-types.ts",
+		"lint": "eslint . && node scripts/lint-lua.ts && node scripts/lint-c.ts",
+		"lint:fix": "eslint . --fix && node scripts/lint-lua.ts --fix && node scripts/lint-c.ts --fix",
+		"prepack": "node --run build:wasm && node --run build",
+		"test": "node --run lint && node --run check-types && node --run test:unit",
+		"test:unit": "node --run build && node --run check-types:lua && vitest run",
+		"test:package": "node scripts/test-package.ts"
+	},
+	"engines": {
+		"node": ">=24.10"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"peerDependencies": {
+		"@cloudflare/vitest-plugin": "^1.11.0",
+		"vitest": "^4.1.0 || ^5.0.0",
+		"wrangler": "^4.171.0"
+	},
+	"peerDependenciesMeta": {
+		"@cloudflare/vitest-plugin": {
+			"optional": true
+		},
+		"vitest": {
+			"optional": true
+		},
+		"wrangler": {
+			"optional": true
+		}
+	},
+	"devDependencies": {
+		"@cloudflare/test-server": "0.1.8",
+		"@cloudflare/vitest-plugin": "1.11.3",
+		"@cloudflare/workers-types": "5.20261210.1",
+		"@johnnymorganz/stylua-bin": "2.6.0",
+		"@nodecraft/eslint-config": "56.0.0",
+		"@semantic-release/commit-analyzer": "14.0.0-beta.6",
+		"@semantic-release/release-notes-generator": "15.0.0-beta.5",
+		"@stylistic/eslint-plugin": "6.1.0",
+		"@types/luaparse": "0.2.13",
+		"@types/node": "26.6.12",
+		"cf": "1.1.0",
+		"eslint": "10.17.0",
+		"eslint-plugin-import-newlines": "2.1.0",
+		"eslint-plugin-import-x": "4.20.1",
+		"eslint-plugin-n": "18.6.0",
+		"eslint-plugin-regexp": "3.3.3",
+		"eslint-plugin-unicorn": "80.0.0",
+		"globals": "17.15.0",
+		"luaparse": "0.3.1",
+		"miniflare": "5.20261208.1",
+		"semantic-release": "26.0.2",
+		"tsdown": "0.23.10",
+		"typescript": "6.0.3",
+		"typescript-eslint": "8.75.0",
+		"vitest": "5.1.2",
+		"wrangler": "4.173.1"
+	},
+	"dependencies": {
+		"jsonc-parser": "3.3.1",
+		"smol-toml": "1.9.1"
+	}
+}

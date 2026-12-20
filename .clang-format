@@ -1,0 +1,31 @@
+# The C sources' style, after the ESLint rules of the TypeScript: tabs, 1TBS braces on every block, indented case
+# labels, one statement per line, and no line length limit (line breaks are the author's).
+BasedOnStyle: LLVM
+UseTab: ForContinuationAndIndentation
+IndentWidth: 4
+TabWidth: 4
+ContinuationIndentWidth: 4
+ColumnLimit: 0
+IndentCaseLabels: true
+IndentGotoLabels: false
+InsertBraces: true
+AllowShortBlocksOnASingleLine: Never
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: false
+PointerAlignment: Right
+AlignAfterOpenBracket: DontAlign
+AlignConsecutiveMacros: None
+AlignTrailingComments: false
+AlignEscapedNewlines: DontAlign
+AlignOperands: DontAlign
+SortIncludes: Never
+ReflowComments: false
+BreakStringLiterals: false
+# the wasm export and import attributes before a function, which belong on its line
+Macros:
+  - EXPORT(name)=__attribute__((export_name(#name)))
+  - IMPORT(name)=__attribute__((import_module("js"), import_name(#name)))
+BreakAfterAttributes: Leave
+AllowShortEnumsOnASingleLine: true

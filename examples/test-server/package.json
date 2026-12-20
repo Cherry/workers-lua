@@ -1,0 +1,18 @@
+{
+	"name": "test-server-lua",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"build": "workers-lua build && cf build",
+		"dev": "node --run build && cf dev",
+		"deploy": "node --run build && cf deploy",
+		"test": "node --run build && vitest run"
+	},
+	"devDependencies": {
+		"@cloudflare/test-server": "0.1.8",
+		"cf": "1.1.0",
+		"vitest": "5.1.2",
+		"workers-lua": "file:../..",
+		"wrangler": "4.173.1"
+	}
+}

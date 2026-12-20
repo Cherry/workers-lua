@@ -1,0 +1,10 @@
+{
+	"$schema": "../../../node_modules/wrangler/config-schema.json",
+	"name": "bench-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "node ../../../dist/cli.js build"
+	},
+	"kv_namespaces": [{ "binding": "KV", "id": "bench" }]
+}

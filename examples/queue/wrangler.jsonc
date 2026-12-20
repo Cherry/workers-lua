@@ -1,0 +1,32 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "queue-lua",
+	"main": "build/worker.js",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	},
+	"queues": {
+		"producers": [
+			{
+				"binding": "JOBS",
+				"queue": "lua-jobs"
+			}
+		],
+		"consumers": [
+			{
+				"queue": "lua-jobs",
+				"max_batch_size": 10,
+				"max_batch_timeout": 1,
+				"max_retries": 3,
+				"retry_delay": 0
+			}
+		]
+	},
+	"kv_namespaces": [
+		{
+			"binding": "RESULTS"
+		}
+	]
+}

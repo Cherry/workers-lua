@@ -1,0 +1,16 @@
+{
+	"name": "kv-lua",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"dev": "wrangler dev",
+		"deploy": "wrangler deploy",
+		"test": "workers-lua test && vitest run"
+	},
+	"devDependencies": {
+		"@cloudflare/vitest-plugin": "1.11.3",
+		"vitest": "5.1.2",
+		"workers-lua": "file:../..",
+		"wrangler": "4.173.1"
+	}
+}

@@ -1,0 +1,10 @@
+{
+	"$schema": "../../../node_modules/wrangler/config-schema.json",
+	"name": "bench-rust",
+	"main": "build/index.js",
+	"compatibility_date": "2026-12-01",
+	"kv_namespaces": [{ "binding": "KV", "id": "bench" }],
+	"build": {
+		"command": "worker-build --release"
+	}
+}
