@@ -24,14 +24,13 @@ router:use(function(_, _, next)
 	return jsonError('Internal Server Error', 500)
 end)
 
--- Everything under /admin needs the bearer token from the ADMIN_TOKEN variable
-router:use(function(request, route, next)
-	if route.url.pathname:find('^/admin/') then
-		local expected = 'Bearer ' .. route.env.ADMIN_TOKEN
-		local given = request.headers:get('authorization') or ''
-		if not worker.crypto.equal(given, expected) then
-			return jsonError('Unauthorized', 401)
-		end
+-- /admin and everything under it needs the bearer token from the ADMIN_TOKEN variable. A prefix is matched against
+-- the path the routes match, so //admin/stats is guarded as /admin/stats is.
+router:use('/admin', function(request, route, next)
+	local expected = 'Bearer ' .. route.env.ADMIN_TOKEN
+	local given = request.headers:get('authorization') or ''
+	if not worker.crypto.equal(given, expected) then
+		return jsonError('Unauthorized', 401)
 	end
 	return next()
 end)

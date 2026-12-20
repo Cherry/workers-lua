@@ -7,8 +7,8 @@
 ---@field query table<string, string> the query string's parameters
 ---@field env Env
 ---@field ctx ExecutionContext
----@field url URL
----@field path string
+---@field url URL the request's URL, with the path the routes match
+---@field path string the path the routes match: without empty segments or a trailing slash
 ---@field href string
 
 ---@alias worker.RouteHandler fun(request: Request, route: worker.Route): worker.Result
@@ -68,9 +68,11 @@ function Router:options(pattern, handler) end
 ---@return worker.Router
 function Router:any(pattern, handler) end
 
----Runs fn before the routes, in the order added.
+---Runs fn before the routes, in the order added. With a prefix such as '/admin' or '/tenants/:id/billing', only for
+---that path and those under it, however they are percent-encoded.
 ---@param fn worker.Middleware
 ---@return worker.Router
+---@overload fun(self: worker.Router, prefix: string, fn: worker.Middleware): worker.Router
 function Router:use(fn) end
 
 ---Answers requests no route matches.

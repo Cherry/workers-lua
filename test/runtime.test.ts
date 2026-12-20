@@ -444,11 +444,181 @@ describe('router middleware and queries', () => {
 		expect(await allowed.json()).toEqual({ q: 'a b!', path: '/search' });
 	});
 
+	it('gives a URL without a query no parameters, rather than reading the URL as one', async () => {
+		const response = await router.handlers.fetch(new Request('http://localhost/search', { headers: { authorization: 'yes' } }), {}, {});
+		expect(await response.json()).toEqual({ path: '/search' });
+		expect(await run(`${js}
+			local function names(text)
+				local found = {}
+				for name in pairs(worker.query(text)) do found[#found + 1] = name end
+				table.sort(found)
+				return table.concat(found, ',')
+			end
+			return table.concat({ names('https://example.com/a=b'), names('/a=b'), names('a=1&b=2'), names('/p?c=3#d=4') }, '|')`)).toBe('||a,b|c');
+	});
+
+	it('reads no query from a fragment', async () => {
+		expect(await run(`${js}
+			local query = worker.query('https://example.com/p#?admin=1')
+			local safe = worker.query('/p?safe=1#&admin=true')
+			return tostring(query.admin) .. ' ' .. safe.safe .. ' ' .. tostring(safe.admin)`)).toBe('nil 1 nil');
+	});
+
 	it('gives middleware a Response for a route that returns a string', async () => {
 		const response = await router.handlers.fetch(new Request('http://localhost/plain', { headers: { authorization: 'yes' } }), {}, {});
 		expect(response.headers.get('x-checked')).toBe('yes');
 		expect(response.headers.get('content-type')).toBe('text/plain;charset=UTF-8');
 		expect(await response.text()).toBe('plain text');
+	});
+});
+
+describe('router middleware and the path', () => {
+	const router = luaWorker(`local Router = require('worker.router')
+		local Response = require('worker').Response
+		local function guard(_, route, next)
+			return Response.text('denied ' .. route.path, { status = 401 })
+		end
+		return Router.new()
+			:use(function(_, route, next)
+				-- a guard written against the path, as an application's own would be
+				if route.url.pathname:find('^/internal/') then
+					return Response.text('denied ' .. route.url.pathname, { status = 401 })
+				end
+				return next()
+			end)
+			:use('/admin', guard)
+			:get('/admin', function() return 'admin home' end)
+			:get('/admin/stats', function() return 'stats' end)
+			:get('/admin/:page', function() return 'page' end)
+			:get('/:section/settings', function(_, route) return route.params.section .. ' settings' end)
+			:get('/internal/keys', function() return 'keys' end)
+			:get('/administrator', function() return 'someone else' end)
+			:get('/where', function(_, route) return route.path .. ' ' .. route.url.pathname .. ' ' .. route.url.search end)`);
+
+	async function fetch(path: string): Promise<string> {
+		const response = await router.handlers.fetch(new Request(`http://localhost${path}`), {}, {});
+		return `${response.status} ${await response.text()}`;
+	}
+
+	it('shows middleware the path the routes match, however the request spelled it', async () => {
+		for (const path of ['/admin/stats', '//admin/stats', '/admin//stats', '/admin/stats/', '///admin///stats//', String.raw`/\admin/stats`, '/x/..//admin/stats']) {
+			expect(await fetch(path), path).toBe('401 denied /admin/stats');
+		}
+		for (const path of ['/internal/keys', '//internal/keys', '/internal//keys/']) {
+			expect(await fetch(path), path).toBe('401 denied /internal/keys');
+		}
+		expect(await fetch('//where/?a=1')).toBe('200 /where /where ?a=1');
+	});
+
+	it('runs middleware with a prefix for that path and those under it only', async () => {
+		expect(await fetch('/admin')).toBe('401 denied /admin');
+		expect(await fetch('//admin/')).toBe('401 denied /admin');
+		expect(await fetch('/admin/anything')).toBe('401 denied /admin/anything');
+		expect(await fetch('/administrator')).toBe('200 someone else');
+		expect(await fetch('/users/settings')).toBe('200 users settings');
+		// a parameter is decoded, so an encoded prefix would reach the route as admin without this
+		expect(await fetch('/%61dmin/settings')).toBe('401 denied /%61dmin/settings');
+	});
+});
+
+// Requests that got past the middleware of other routers (Hono, @fastify/middie, @fastify/express, h3, @koa/router)
+describe('router middleware against paths spelled to avoid it', () => {
+	const router = luaWorker(`local Router = require('worker.router')
+		local Response = require('worker').Response
+		local function guard()
+			return Response.text('denied', { status = 401 })
+		end
+		return Router.new()
+			:use('/admin/*', guard)
+			:use('internal/', guard)
+			:use('/tenants/:id/admin', guard)
+			:use('/100%25', guard)
+			:use('/files/private', guard)
+			:get('/:section/settings', function(_, route) return route.params.section .. ' settings' end)
+			:get('/tenants/:id/admin', function() return 'tenant admin' end)
+			:get('/tenants/:id/admin/keys', function() return 'tenant keys' end)
+			:get('/tenants/:id/about', function(_, route) return 'about ' .. route.params.id end)
+			:get('/100%25/off', function() return 'discount' end)
+			:get('/files/*', function(_, route) return 'file ' .. route.params['*'] end)
+			:get('/admin-public/info', function() return 'public' end)
+			:get('/internal', function() return 'internal' end)`);
+
+	async function fetch(path: string, method = 'GET'): Promise<string> {
+		// a Request tidies its URL and method, and the router must be safe with both as they were sent
+		const request = new Request('http://localhost/');
+		Object.defineProperties(request, { url: { value: `http://localhost${path}` }, method: { value: method } });
+		const response = await router.handlers.fetch(request, {}, {});
+		return `${response.status} ${await response.text()}`;
+	}
+
+	it('takes a prefix written as a pattern, with or without its slashes', async () => {
+		for (const path of ['/admin', '/admin/settings', '/internal', '/internal/settings', '/tenants/a/admin', '/tenants/a/admin/keys', '/100%25/off']) {
+			expect(await fetch(path), path).toBe('401 denied');
+		}
+		// a prefix ends at a segment's end
+		expect(await fetch('/admin-public/info')).toBe('200 public');
+		expect(await fetch('/administrator/settings')).toBe('200 administrator settings');
+		expect(await fetch('/tenants/a/about')).toBe('200 about a');
+	});
+
+	it('guards a path that only decodes to one under the prefix', async () => {
+		const paths = [
+			'/%61dmin/settings',
+			'/admin%2Fsettings',
+			'/%61dmin%2Fsettings',
+			'/admin%5C/settings',
+			'/tenants/a%2Fb/admin',
+			'/tenants/%61/%61dmin/keys',
+			'/files/private%2Fkey',
+			'/files/%70rivate/key',
+			'/files//private/key',
+			'/files/private%2F..%2Fpublic',
+			// line ends and sequences that aren't percent-encoding at all
+			'/admin/%0Asettings',
+			'/admin/%E2%80%A8',
+			'/admin/%',
+			'/admin/%zz',
+			'/%61dmin/%',
+		];
+		for (const path of paths) {
+			expect(await fetch(path), path).toBe('401 denied');
+		}
+	});
+
+	it('guards a path that a handler could resolve to one under the prefix', async () => {
+		// the wildcard route would be handed '../admin/settings' and the like, to make a URL or a file path from
+		const paths = [
+			'/files/x%2F..%2F..%2Fadmin/settings',
+			'/files/public%5C..%5Cprivate/key',
+			'/files/%2E%2E%2Fadmin',
+			'/files/x%2F.%2F',
+			'/files/../admin/settings',
+			String.raw`/files/x\..\private`,
+			'/files/..',
+		];
+		for (const path of paths) {
+			expect(await fetch(path), path).toBe('401 denied');
+		}
+		// dots that are part of a name resolve to nothing else
+		expect(await fetch('/files/..hidden/a.b/...')).toBe('200 file ..hidden/a.b/...');
+	});
+
+	it('passes only a path that no handler sees as one under the prefix', async () => {
+		// decoded once, by the middleware as by the routes
+		expect(await fetch('/%2561dmin/settings')).toBe('200 %61dmin settings');
+		expect(await fetch('/ADMIN/settings')).toBe('200 ADMIN settings');
+		expect(await fetch('/admin;v=1/settings')).toBe('200 admin;v=1 settings');
+		expect(await fetch('/files/public/key')).toBe('200 file public/key');
+		// a parameter is never empty, so the tenant's routes don't match without one
+		expect(await fetch('/tenants//admin')).toMatch(/^404 /);
+		expect(await fetch('/tenants//admin/keys')).toMatch(/^404 /);
+	});
+
+	it('answers a method named for an object property as any other it has no route for', async () => {
+		for (const method of ['__proto__', 'constructor', 'get']) {
+			expect(await fetch('/internal', method), method).toBe('401 denied');
+			expect(await fetch('/users/settings', method), method).toBe('405 Method Not Allowed');
+		}
 	});
 });
 
@@ -464,6 +634,22 @@ describe('worker helpers', () => {
 			local c = worker.cookies.parse('a=1; b="two%20words"; a=3')
 			return c.a .. '|' .. c.b .. '|' .. worker.cookies.serialize('s', 'x y', { maxAge = 60, sameSite = 'Lax', secure = true })`))
 			.toBe('1|two words|s=x%20y; Max-Age=60; SameSite=Lax; Secure');
+	});
+
+	it('refuses a cookie whose name or attributes would add attributes of their own', async () => {
+		expect(await run(String.raw`${js}
+			local results = {}
+			for _, cookie in ipairs({
+				{ 'id; Domain=evil.example', 'x' },
+				{ 'id', 'x', { path = '/; Domain=evil.example' } },
+				{ 'id', 'x', { domain = 'example.com\r\nSet-Cookie: other=1' } },
+				{ 'id', 'x', { sameSite = 'None; Secure' } },
+				{ '__Host-id', 'a;b', { path = '/', domain = 'example.com' } },
+			}) do
+				local ok, result = pcall(worker.cookies.serialize, table.unpack(cookie, 1, 3))
+				results[#results + 1] = ok and result or 'error'
+			end
+			return table.concat(results, '|')`)).toBe('error|error|error|error|__Host-id=a%3Bb; Domain=example.com; Path=/');
 	});
 
 	it('encodes base64 and hex, keeping bytes intact', async () => {

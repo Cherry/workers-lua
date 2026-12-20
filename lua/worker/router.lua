@@ -8,7 +8,10 @@
 --
 -- Patterns are split on '/'. A ':name' segment matches any one segment and a '*' at the end matches the rest of the
 -- path, both captured in route.params ('*' as params['*']). Handlers get the request and a route table with params,
--- query (the query parameters), env, ctx and url (a URL object), and return a Response.
+-- query (the query parameters), env, ctx, path and url (a URL object), and return a Response.
+--
+-- Routes match a path without its empty segments or a trailing slash, so '//a/b/' is '/a/b'. route.path and route.url
+-- hold that path, for middleware to decide on the same path the routes match; request.url has it as it was sent.
 local js = require('js')
 local worker = require('worker')
 
@@ -88,6 +91,26 @@ local function match(route, segments, path)
 	return params
 end
 
+-- Whether a path's segments start with a middleware prefix's, where false stands for any one segment
+local function under(literals, segments)
+	if #segments < #literals then
+		return false
+	end
+	for i = 1, #literals do
+		local literal = literals[i]
+		if literal and literal ~= segments[i] then
+			return false
+		end
+	end
+	return true
+end
+
+-- Whether a decoded path has a dot segment or a backslash: a URL or file path a handler builds from it may resolve to
+-- a path under any prefix, so every prefix's middleware runs for it
+local function relative(path)
+	return find(path, '\\', 1, true) or find(path, '/%.%.?/') or find(path, '/%.%.?$')
+end
+
 local function allows(route, method)
 	local wanted = route.method
 	-- HEAD is GET without the body, which the runtime drops
@@ -162,9 +185,41 @@ function Router:any(pattern, handler)
 end
 
 -- Runs fn(request, route, next) before the routes: return next() to continue, or a Response to answer early.
--- next() gives a Response, even for a route that returns a string.
-function Router:use(fn)
-	self.middleware[#self.middleware + 1] = fn
+-- next() gives a Response, even for a route that returns a string. With a prefix, as in router:use('/admin', fn), it
+-- runs only for that path and the paths under it, however they're percent-encoded. The prefix is a pattern as a
+-- route's is: ':name' is any one segment, and '/admin/*' is the same prefix as '/admin'. It also runs for any path
+-- that decodes to one with a '..' or '.' segment or a backslash, which could be resolved to a path under the prefix.
+function Router:use(prefix, fn)
+	if fn == nil then
+		self.middleware[#self.middleware + 1] = prefix
+		return self
+	end
+	local literals = split(prefix)
+	if literals[#literals] == '*' then
+		literals[#literals] = nil
+	end
+	for i, part in ipairs(literals) do
+		if sub(part, 1, 1) == ':' then
+			literals[i] = false
+		end
+	end
+	if #literals == 0 then
+		self.middleware[#self.middleware + 1] = fn
+		return self
+	end
+	self.middleware[#self.middleware + 1] = function(request, route, next)
+		local path = route.path
+		local covered = under(literals, split(path))
+		if not covered then
+			-- decoded too, as parameters are: /%61dmin/x and /admin%2Fx reach a handler as admin through /:section/x or /*
+			local decoded = decode(path)
+			covered = (decoded ~= path and under(literals, split(decoded))) or relative(decoded)
+		end
+		if covered then
+			return fn(request, route, next)
+		end
+		return next()
+	end
 	return self
 end
 
@@ -181,14 +236,10 @@ function Router:dispatch(request, route)
 	local allowed = false
 	local found
 	local foundIndex = math.huge
-	local candidates = self.static[path]
+	local candidates = self.static[path] or EMPTY
 	local segments
-	if candidates == nil and path ~= '/' and (find(path, '//', 1, true) or sub(path, -1) == '/') then
-		-- the path as the routes were stored: without empty segments or a trailing slash
-		segments = split(path)
-		candidates = self.static['/' .. table.concat(segments, '/')]
-	end
-	candidates = candidates or EMPTY
+	-- a wildcard captures the rest of the path as it was sent
+	local sent = route.rawPath or path
 	for i = 1, #candidates do
 		local candidate = candidates[i]
 		allowed = true
@@ -206,7 +257,7 @@ function Router:dispatch(request, route)
 			break
 		end
 		segments = segments or split(path)
-		local params = match(candidate, segments, path)
+		local params = match(candidate, segments, sent)
 		if params then
 			allowed = true
 			if allows(candidate, method) then
@@ -227,7 +278,7 @@ function Router:dispatch(request, route)
 	return worker.Response.text('Not Found', { status = 404 })
 end
 
--- The path of an absolute URL, between its host and its query or fragment
+-- The path of an absolute URL, between its host and its query or fragment, and where it starts and ends
 local function pathOf(href)
 	local authority = find(href, '://', 1, true)
 	local start = authority and find(href, '[/?#]', authority + 3)
@@ -235,12 +286,21 @@ local function pathOf(href)
 		return '/'
 	end
 	local stop = find(href, '[?#]', start + 1)
-	return sub(href, start, stop and stop - 1)
+	stop = stop and stop - 1 or #href
+	return sub(href, start, stop), start, stop
 end
 
 function Router:handle(request, env, ctx)
 	local href = request.url
-	local route = setmetatable({ env = env, ctx = ctx, href = href, path = pathOf(href) }, RouteMeta)
+	local path, start, stop = pathOf(href)
+	local rawPath
+	if path ~= '/' and (find(path, '//', 1, true) or sub(path, -1) == '/') then
+		-- middleware must see the path the routes match: a check of '/admin' would otherwise miss '//admin'
+		rawPath = path
+		path = '/' .. table.concat(split(path), '/')
+		href = sub(href, 1, start - 1) .. path .. sub(href, stop + 1)
+	end
+	local route = setmetatable({ env = env, ctx = ctx, href = href, path = path, rawPath = rawPath }, RouteMeta)
 	local middleware = self.middleware
 	if #middleware == 0 then
 		return self:dispatch(request, route)
