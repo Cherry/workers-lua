@@ -12,6 +12,6 @@
 	},
 	"devDependencies": {
 		"workers-lua": "file:..",
-		"wrangler": "4.171.1"
+		"wrangler": "4.173.1"
 	}
 }
