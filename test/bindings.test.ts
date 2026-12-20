@@ -52,4 +52,15 @@ describe('bindings', () => {
 		const version = await json<Record<string, unknown>>(response);
 		expect(version).toEqual({ id: expect.any(String), tag: expect.any(String), timestamp: expect.any(String) });
 	});
+
+	it('creates, links and updates custom tracing spans across yields', async () => {
+		const response = await mf.dispatchFetch('http://localhost/trace');
+		expect(await json<Record<string, unknown>>(response)).toEqual({
+			hasContext: true,
+			activeAfterYield: true,
+			withMatches: true,
+			result: 'done',
+			entered: 'entered-ok',
+		});
+	});
 });

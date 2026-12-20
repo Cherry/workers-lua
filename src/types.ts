@@ -20,8 +20,16 @@ const LISTS = {
 	mtls_certificates: 'Fetcher',
 	secrets_store_secrets: 'SecretsStoreSecret',
 	pipelines: 'Pipeline',
+	oidc_tokens: 'OidcTokenBinding',
 	workflows: 'Workflow',
 } as const;
+
+const FEDERATED_PROVIDERS: Record<string, string> = {
+	aws: 'AwsCredentialBinding',
+	gcp: 'GcpCredentialBinding',
+	anthropic: 'AnthropicCredentialBinding',
+	openai: 'OpenAiCredentialBinding',
+};
 
 // Bindings that are one object with a binding name
 const SINGLES = {
@@ -32,8 +40,8 @@ const SINGLES = {
 	version_metadata: 'WorkerVersionMetadata',
 } as const;
 
-// Keys that hold no binding named by a binding field, whatever their values look like
-const NOT_BINDINGS = new Set(['vars', 'env', 'previews']);
+// Keys that hold no binding named by a binding field, or are handled separately above
+const NOT_BINDINGS = new Set(['vars', 'env', 'previews', 'federated_credentials']);
 
 const IDENTIFIER = /^[A-Z_]\w*$/i;
 // A string var is typed as its value, as wrangler types does, when it can be written as a LuaLS literal
@@ -66,6 +74,11 @@ function sectionBindings(section: WranglerConfig): [string, string][] {
 		const binding = section[key as keyof typeof SINGLES]?.binding;
 		if (binding) {
 			found.push([binding, type]);
+		}
+	}
+	for (const { binding, provider } of section.federated_credentials ?? []) {
+		if (binding) {
+			found.push([binding, (provider && FEDERATED_PROVIDERS[provider]) || 'JsObject']);
 		}
 	}
 	for (const { name } of section.durable_objects?.bindings ?? []) {

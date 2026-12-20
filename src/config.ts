@@ -35,6 +35,8 @@ export interface WranglerConfig {
 	mtls_certificates?: Binding[];
 	secrets_store_secrets?: Binding[];
 	pipelines?: Binding[];
+	oidc_tokens?: Binding[];
+	federated_credentials?: (Binding & { provider?: string; })[];
 	send_email?: Named[];
 	ratelimits?: Named[];
 	ai?: Binding;

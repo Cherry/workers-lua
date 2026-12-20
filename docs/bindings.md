@@ -178,6 +178,32 @@ end
 
 Both call your Cloudflare account, in `wrangler dev` too, so the tests in this repo don't run them.
 
+## Federated credentials and OIDC tokens
+
+```jsonc
+"federated_credentials": [
+	{ "binding": "AWS", "provider": "aws", "role_arn": "arn:aws:iam::123456789012:role/worker", "region": "us-east-1" },
+	{ "binding": "CLAUDE", "provider": "anthropic", "rule_id": "<rule id>" }
+],
+"oidc_tokens": [
+	{ "binding": "API_TOKEN", "audience": "https://api.example.com" }
+]
+```
+
+```lua
+-- Federated credentials sign or authenticate the request outside the Worker; the Worker never sees the token
+local s3 = env.AWS:fetch('https://my-bucket.s3.us-east-1.amazonaws.com/hello.txt')
+local claude = env.CLAUDE:fetch('https://api.anthropic.com/v1/messages', { method = 'POST', body = payload })
+
+-- OIDC tokens return a short-lived JWT for the binding's configured audience
+local jwt = env.API_TOKEN:getToken()
+local api = worker.fetch('https://api.example.com/data', {
+	headers = { authorization = 'Bearer ' .. jwt },
+})
+```
+
+`federated_credentials` supports `aws`, `gcp`, `anthropic` and `openai`, each typed with its provider's binding class in `env.lua`.
+
 ## Smaller bindings
 
 ```jsonc
