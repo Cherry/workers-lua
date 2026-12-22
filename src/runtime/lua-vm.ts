@@ -56,8 +56,8 @@ const SNAPSHOT_GAP = 8;
 
 /** Options for a VM that records a snapshot, or starts from one. */
 export interface LuaVMOptions {
-	/** Prepares the VM for record() and snapshot(). */
-	record?: boolean;
+	/** Prepares the VM for record() and snapshot(), with this seed for string hashes. */
+	record?: { seed: number; };
 	/** A snapshot() to start from instead of booting: make the same calls that recorded it, then call live(). */
 	snapshot?: Uint8Array;
 	/** The project's compiled Lua functions, kernels.wasm, attached to the bytecode they were compiled from as it loads. */
@@ -304,7 +304,7 @@ export class LuaVM {
 	constructor(module: WebAssembly.Module, options: LuaVMOptions = {}) {
 		this.#hostCalls = this.#imports();
 		const imports: WebAssembly.Imports = {
-			wasi_snapshot_preview1: createWasi(() => this.#exports.memory, { deterministic: options.record }),
+			wasi_snapshot_preview1: createWasi(() => this.#exports.memory, { seed: options.record?.seed }),
 			workers_lua: options.record ? this.#recorded(this.#hostCalls) : this.#hostCalls,
 			// csrc/math.c's trigonometric functions
 			Math: { sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan2: Math.atan2 },
@@ -1138,7 +1138,7 @@ export class LuaVM {
 	/** Starts logging what a snapshot replays: call it after preloading modules, before calling into Lua. */
 	record(): void {
 		if (!this.#initial) {
-			throw new Error('record() needs a VM made with { record: true }');
+			throw new Error('record() needs a VM made with { record: { seed } }');
 		}
 		this.#log = [];
 	}

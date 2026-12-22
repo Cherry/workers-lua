@@ -91,10 +91,10 @@ function loadRuntime(vm: LuaVM): Dispatch {
 /**
  * Boots a VM with the modules and the workers-lua runtime loaded, and records it, for a Worker to start from rather than
  * boot: that skips most of the wasm a first request would otherwise compile. Lua code doesn't run until the main module
- * is required, so its top level still runs in the Worker.
+ * is required, so its top level still runs in the Worker. The seed for string hashes should be random and kept private.
  */
-export function snapshotRuntime(wasm: WebAssembly.Module, modules: Record<string, Uint8Array>, kernels?: WebAssembly.Module): Uint8Array {
-	const vm = new LuaVM(wasm, { record: true, kernels });
+export function snapshotRuntime(wasm: WebAssembly.Module, modules: Record<string, Uint8Array>, kernels: WebAssembly.Module | undefined, seed: number): Uint8Array {
+	const vm = new LuaVM(wasm, { record: { seed }, kernels });
 	for (const [name, module] of Object.entries(modules)) {
 		vm.preload(name, module);
 	}
