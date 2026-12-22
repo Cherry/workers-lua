@@ -96,7 +96,7 @@ Anything else, such as a metamethod or a key a table lacks, goes to the interpre
 
 A call to a Lua function goes through the interpreter as well, so loops that mostly call Lua functions gain little.
 
-Loops over arrays and fields run about twice as fast as interpreted. Loops that spend their time making strings or tables, like `/strings` in the [benchmarks](performance.md), gain 15 to 25%.
+Loops over arrays and fields run about twice as fast as interpreted. Loops that spend their time making strings or tables, like `/strings` in the [benchmarks](performance.md), gain 20 to 30%.
 
 ## Patches to Lua
 
@@ -105,6 +105,8 @@ The wasm build patches Lua for speed (`PATCHES` in `scripts/build-wasm.ts`):
 - Generic `for` loops over `pairs` and `ipairs` skip the call to the iterator.
 - Integers turn into strings without `printf`.
 - `..` with a number, and `table.concat` of strings, each build their result in one pass.
+- `table.sort` without a comparison function sorts arrays of only integers, floats or strings directly.
+- Collected JavaScript values are released without a protected call.
 
 None of these change what Lua code sees, except that `next`'s invalid key error gains the loop's position.
 

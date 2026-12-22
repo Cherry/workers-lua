@@ -66,9 +66,9 @@ The docs are at [workers-lua.jross.dev](https://workers-lua.jross.dev/docs), bui
 
 Benchmarked in workerd against the same Worker in Rust ([workers-rs](https://github.com/cloudflare/workers-rs)), C ([cgull](https://github.com/matthewp/cgull)) and JavaScript:
 
-- Typical requests (routing, JSON, bodies and KV) run faster in Lua than in Rust or C, and 5 to 25% slower than in JavaScript.
+- Typical requests (routing, JSON and bodies) run faster in Lua than in Rust or C, and about 10 to 20% slower than in JavaScript. KV reads are about level with Rust.
 - Numeric functions compile ahead of time to WebAssembly and run as fast as Rust.
-- The upload is the largest of the four, at 155 KiB gzipped.
+- The upload is the largest of the four, at 157 KiB gzipped.
 
 [Performance](https://workers-lua.jross.dev/docs/performance) has the numbers.
 

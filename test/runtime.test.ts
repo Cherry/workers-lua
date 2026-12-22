@@ -828,3 +828,128 @@ describe('the bridge\'s fast paths', () => {
 	});
 });
 
+
+describe('sorting without a comparison function', () => {
+	it('orders integers, floats and strings as a comparison function does', async () => {
+		expect(await run(`${js}
+			local function less(a, b) return a < b end
+			local long = string.rep('k', 45)
+			local makers = {
+				integers = function(x) return x % 50 - 25 end,
+				extremes = function(x) return x % 2 == 0 and math.mininteger + x or math.maxinteger - x end,
+				floats = function(x) return (x % 50 - 25) / 4 end,
+				infinite = function(x) return x % 3 == 0 and 1/0 or x % 3 == 1 and -1/0 or x + 0.5 end,
+				numbers = function(x) return x % 2 == 0 and x or x + 0.5 end,
+				short = function(x) return 's' .. x % 50 end,
+				bytes = function(x) return string.char(x % 3, x % 256) end,
+				long = function(x) return long .. x % 50 end,
+				strings = function(x) return x % 2 == 0 and long .. x or 's' .. x end,
+			}
+			local wrong = {}
+			for name, make in pairs(makers) do
+				for _, n in ipairs({ 0, 1, 2, 7, 8, 9, 16, 17, 31, 100, 1000 }) do
+					local x, a, b = 7, {}, {}
+					for i = 1, n do
+						x = (x * 1103515245 + 12345) % 2147483648
+						a[i] = make(x >> 8)
+						b[i] = a[i]
+					end
+					table.sort(a)
+					table.sort(b, less)
+					for i = 1, n do
+						if a[i] ~= b[i] or #a ~= n then wrong[#wrong + 1] = name .. n break end
+					end
+				end
+			end
+			return 'wrong: ' .. table.concat(wrong, ',')`)).toBe('wrong: ');
+	});
+
+	it('leaves what it can\'t compare, and tables with metamethods, to Lua', async () => {
+		expect(await run(`${js}
+			local _, mixed = pcall(table.sort, { 1, 'a', 2 })
+			local _, tables = pcall(table.sort, { {}, {} })
+			local store = { 3, 1, 2 }
+			local proxy = setmetatable({}, {
+				__index = store, __len = function() return 3 end, __newindex = function(_, k, v) store[k] = v end,
+			})
+			table.sort(proxy)
+			pcall(table.sort, { 0/0, 1.5, 0/0, 0.5 })
+			return mixed:match('attempt to compare') .. ' ' .. tables:match('attempt to compare') .. ' ' .. table.concat(store, ',')`))
+			.toBe('attempt to compare attempt to compare 1,2,3');
+	});
+});
+
+describe('calls that wait', () => {
+	it('waits in a tail call, with varargs, in protected calls and in coroutines', async () => {
+		expect(await run(`${js}
+			local P = g.Promise
+			local function tail(v) return P:resolve(v) end
+			local function varargs(...) return P:resolve((select(2, ...))) end
+			local ok, err = pcall(function() return P:reject('no') end)
+			local co = coroutine.wrap(function(v) return coroutine.yield(tail(v)) end)
+			local first = co('c')
+			return table.concat({ tail('a'), varargs('x', 'b', 'y'), tostring(ok), err, first, co('d') }, ' ')`)).toBe('a b false no c d');
+	});
+
+	it('names the line that waits where Lua can\'t', async () => {
+		expect(await run(`${js}
+			local ok, err = pcall(table.sort, { 2, 1 }, function(a, b)
+				return g.Promise:resolve(a < b)
+			end)
+			return tostring(ok) .. ' ' .. err`)).toMatch(/^false .*:\d+: cannot wait for a JavaScript promise here/);
+	});
+});
+
+describe('reading a method again', () => {
+	it('gives the method the object has now', async () => {
+		expect(await run(`${js}
+			local a, b = js.new(g.Object), js.new(g.Object)
+			a.name, b.name = 'a', 'b'
+			local source = "return function() { return this.name + '%s' }"
+			local one = js.new(g.Function, source:format('1'))()
+			local two = js.new(g.Function, source:format('2'))()
+			a.f, b.f = one, one
+			local out = { a:f(), a:f(), b:f() }
+			local before = a.f
+			a.f = two
+			out[4], out[5], out[6] = a:f(), b:f(), before()
+			a.f = 5
+			out[7] = a.f
+			a.f = nil
+			out[8] = tostring(a.f)
+			return table.concat(out, ' ')`)).toBe('a1 a1 b1 a2 b1 a1 5 nil');
+	});
+
+	it('gives the right method when a getter reads another from the same object', async () => {
+		expect(await run(`${js}
+			local obj = js.new(g.Object)
+			local max, min = g.Math.max, g.Math.min
+			obj.min = min
+			obj.max = max
+			g.Object:defineProperty(obj, 'pick', { get = function()
+				local _ = obj.min
+				collectgarbage()
+				return max
+			end })
+			local first = obj.max(1, 2)
+			return first .. ' ' .. obj.pick(1, 2) .. ' ' .. obj.min(1, 2) .. ' ' .. obj.pick(1, 2)`)).toBe('2 2 1 2');
+	});
+});
+
+describe('object keys', () => {
+	it('keeps each key its own across many objects, whatever its bytes', async () => {
+		const names = Array.from({ length: 700 }, (_, i) => `k${i * 7919}`);
+		const odd = ['', '__proto__', 'é', 'Ã©', 'constructor', 'x'.repeat(32), 'x'.repeat(33), '1', '日本'];
+		const expected = Object.fromEntries([...names, ...odd].map(name => [name, `${name}!`]));
+		const text = await run(`${js}
+			local keys = js.tolua(g.JSON.parse([==[${JSON.stringify([...names, ...odd])}]==]))
+			local rows = {}
+			for i = 1, 3 do
+				rows[i] = {}
+				for _, key in ipairs(keys) do rows[i][key] = key .. '!' end
+			end
+			return worker.json.encode(rows)`);
+		const sorted = (value: object) => Object.entries(value).toSorted(([left], [right]) => (left < right ? -1 : 1));
+		expect((JSON.parse(text) as object[]).map(row => sorted(row))).toEqual(Array.from({ length: 3 }, () => sorted({ ...expected, ['__proto__']: '__proto__!' })));
+	});
+});

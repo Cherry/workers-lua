@@ -41,4 +41,4 @@ node bench/vm.ts            # times lua.wasm alone in Node
 - **first request:** the first request to that instance.
 - **request times:** a driver Worker calls the app through a service binding in batches of sequential requests, and the best of several rounds is reported. workerd's clock only advances across I/O, in whole milliseconds, so only a batch's mean is meaningful.
 
-Apps take turns in each round, so a change in the machine's load doesn't fall on one app. The numbers still vary a few percent from run to run.
+Apps take turns in each round, and in going first, so neither a change in the machine's load nor the order falls on one app. The numbers still vary a few percent from run to run.

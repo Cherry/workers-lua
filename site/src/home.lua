@@ -27,11 +27,11 @@ local FEATURES = [[
 
 -- Mean time per request in workerd, from docs/performance.md
 local BENCHMARKS = {
-	{ 'GET / text', '187 µs', '208 µs', '231 µs', '159 µs' },
-	{ 'POST /echo', '256 µs', '281 µs', '305 µs', '235 µs' },
-	{ 'GET /kv', '1073 µs', '1119 µs', '1183 µs', '1004 µs' },
-	{ '/fib/25', '450 µs', '430 µs', '480 µs', '870 µs' },
-	{ 'upload, gzip', '155 KiB', '78 KiB', '33 KiB', '1 KiB' },
+	{ 'GET / text', '178 µs', '198 µs', '212 µs', '152 µs' },
+	{ 'POST /echo', '246 µs', '275 µs', '274 µs', '209 µs' },
+	{ 'GET /kv', '972 µs', '944 µs', '1062 µs', '890 µs' },
+	{ '/fib/25', '475 µs', '460 µs', '525 µs', '945 µs' },
+	{ 'upload, gzip', '157 KiB', '78 KiB', '33 KiB', '1 KiB' },
 }
 
 local function benchmarks()

@@ -127,6 +127,8 @@ const JS_OBJECT = 4;
 const JS_LUA_FUNCTION = 5;
 const JS_THENABLE = 6;
 const JS_FUNCTION = 7;
+// the function Lua last read from the object, which it still holds
+const JS_SAME = 8;
 // a result handed to Lua without the stack, with its data above the low 8 bits (JS_INLINE in csrc/bridge.c)
 const JS_INLINE = 0x10;
 // refs and registry indexes past this don't fit above the kind in an i32 result
@@ -651,6 +653,22 @@ export class LuaVM {
 		return this.#stack.pop();
 	}
 
+	// The top count values, in order; most calls take one or two, which popping gets quicker than splice
+	#popArgs(count: number): unknown[] {
+		if (count === 0) {
+			return [];
+		}
+		const stack = this.#stack;
+		if (count === 1) {
+			return [stack.pop()];
+		}
+		if (count === 2) {
+			const last = stack.pop();
+			return [stack.pop(), last];
+		}
+		return stack.splice(stack.length - count);
+	}
+
 	#top(): unknown {
 		return this.#stack.at(-1);
 	}
@@ -1043,7 +1061,19 @@ export class LuaVM {
 				const object = this.#refs[ref] as Record<number, unknown>;
 				return object[Array.isArray(object) ? index - 1 : index];
 			}),
-			get_ref_key: (ref: number, key: number) => this.#result(() => (this.#refs[ref] as Record<PropertyKey, unknown>)[this.#keys[key] as PropertyKey]),
+			get_ref_key: (ref: number, key: number, last: number) => {
+				try {
+					const value = (this.#refs[ref] as Record<PropertyKey, unknown>)[this.#keys[key] as PropertyKey];
+					if (last !== 0 && value === this.#refs[last]) {
+						return JS_SAME;
+					}
+					return this.#hand(value);
+				} catch (error) {
+					this.#rethrowIfBroken(error);
+					stack.push(error);
+					return -1;
+				}
+			},
 			set: () => this.#guard(() => {
 				const value = this.#pop();
 				const key = this.#pop();
@@ -1057,11 +1087,11 @@ export class LuaVM {
 				return Reflect.apply(fn, thisArg, args);
 			}),
 			call_ref: (fn: number, self: number, nargs: number) => this.#result(() => {
-				const args = stack.splice(stack.length - nargs);
+				const args = this.#popArgs(nargs);
 				return Reflect.apply(this.#refs[fn] as AnyFunction, self < 0 ? undefined : this.#refs[self], args);
 			}),
 			construct_ref: (ctor: number, nargs: number) => this.#result(() => {
-				const args = stack.splice(stack.length - nargs);
+				const args = this.#popArgs(nargs);
 				return Reflect.construct(this.#refs[ctor] as new (...args: unknown[]) => unknown, args);
 			}),
 			instance_of: () => this.#guard(() => {

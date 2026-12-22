@@ -64,6 +64,7 @@ const HOT = new Set([
 	'ltablib.c',
 	'ltm.c',
 	'lvm.c',
+	'sort.c',
 	'string.c',
 ]);
 
@@ -104,7 +105,7 @@ const PATCHES: Patch[] = [
 	},
 	{
 		file: 'lvm.c',
-		why: 'steps pairs and ipairs loops over tables in place, rather than calling next or the ipairs iterator each time; returns to lua_resume when a C function it called yielded by returning (ldo.c); and joins a short string and a number without making the number a string first',
+		why: 'steps pairs and ipairs loops over tables in place, rather than calling next or the ipairs iterator each time; returns to lua_resume when a C function it called, or tail called, yielded by returning (ldo.c); and joins a short string and a number without making the number a string first',
 		replacements: [
 			[
 				'void luaV_concat (lua_State *L, int total) {\n  if (total == 1)\n    return;  /* "all" values already concatenated */\n  do {\n    StkId top = L->top.p;\n    int n = 2;  /* number of elements handled in this pass (at least 2) */\n    if (',
@@ -150,6 +151,10 @@ const PATCHES: Patch[] = [
 			[
 				'        if ((newci = luaD_precall(L, ra, nresults)) == NULL)\n          updatetrap(ci);  /* C call; nothing else to be done */\n',
 				'        if ((newci = luaD_precall(L, ra, nresults)) == NULL) {\n          if (l_unlikely(L->status == LUA_YIELD))  /* yielded by returning */\n            return;\n          updatetrap(ci);  /* C call; nothing else to be done */\n        }\n',
+			],
+			[
+				'        if ((n = luaD_pretailcall(L, ci, ra, b, delta)) < 0)  /* Lua function? */\n          goto startfunc;  /* execute the callee */\n',
+				'        if ((n = luaD_pretailcall(L, ci, ra, b, delta)) < 0) {  /* Lua function? */\n          if (l_unlikely(L->status == LUA_YIELD))  /* a C function that yielded by returning */\n            return;\n          goto startfunc;  /* execute the callee */\n        }\n',
 			],
 			['#include "lvm.h"\n', '#include "lvm.h"\n\nint wl_next (lua_State *L);\nint wl_ipairsaux (lua_State *L);\n'],
 			[
@@ -471,6 +476,28 @@ const PATCHES: Patch[] = [
 		],
 	},
 	{
+		file: 'ltablib.c',
+		why: 'sorts arrays of only integers, only floats or only strings, without a comparison function, as C values (csrc/sort.c)',
+		replacements: [
+			['static int sort (lua_State *L) {\n', 'int wl_sortplain (lua_State *L, lua_Integer count);\n\nstatic int sort (lua_State *L) {\n'],
+			[
+				'    lua_settop(L, 2);  /* make sure there are two arguments */\n    auxsort(',
+				'    lua_settop(L, 2);  /* make sure there are two arguments */\n    if (lua_isnil(L, 2) && wl_sortplain(L, n))\n      return 0;\n    auxsort(',
+			],
+		],
+	},
+	{
+		file: 'lgc.c',
+		why: 'releases a collected JsValue\'s host object directly (csrc/bridge.c), rather than through a protected call of its __gc',
+		replacements: [
+			['static void GCTM (lua_State *L) {\n', 'int wl_collectref (const Udata *u);\n\nstatic void GCTM (lua_State *L) {\n'],
+			[
+				'  setgcovalue(L, &v, udata2finalize(g));\n',
+				'  setgcovalue(L, &v, udata2finalize(g));\n  if (ttisfulluserdata(&v) && wl_collectref(uvalue(&v)))\n    return;\n',
+			],
+		],
+	},
+	{
 		file: 'lstate.h',
 		why: 'remembers the C call depth of the Lua code lua_resume runs, for lua_yieldk to see it has no C frames to unwind',
 		replacements: [
@@ -488,24 +515,6 @@ const PATCHES: Patch[] = [
 			[
 				'  n = (*f)(L);  /* do the actual call */\n  lua_lock(L);\n',
 				'  n = (*f)(L);  /* do the actual call */\n  lua_lock(L);\n  if (l_unlikely(n == WL_YIELDED))  /* lua_resume finishes the call when it resumes */\n    return n;\n',
-			],
-			[
-				'    case LUA_VCCL:  /* C closure */\n      return precallC(L, func, status, clCvalue(s2v(func))->f);\n    case LUA_VLCF:  /* light C function */\n      return precallC(L, func, status, fvalue(s2v(func)));\n    case LUA_VLCL: {  /* Lua function */\n      Proto *p = clLvalue(s2v(func))->p;\n      int fsize = p->maxstacksize;  /* frame size */\n      int nfixparams',
-				[
-					'    case LUA_VCCL:  /* C closure */',
-					'    case LUA_VLCF: {  /* light C function */',
-					'      /* one level deeper, so a yield in a tail call throws: OP_TAILCALL has no way to stop for it */',
-					'      int n;',
-					'      L->nCcalls++;',
-					'      n = precallC(L, func, status, ttypetag(s2v(func)) == LUA_VCCL ? clCvalue(s2v(func))->f : fvalue(s2v(func)));',
-					'      L->nCcalls--;',
-					'      return n;',
-					'    }',
-					'    case LUA_VLCL: {  /* Lua function */',
-					'      Proto *p = clLvalue(s2v(func))->p;',
-					'      int fsize = p->maxstacksize;  /* frame size */',
-					'      int nfixparams',
-				].join('\n'),
 			],
 			[
 				'  while ((ci = L->ci) != &L->base_ci) {  /* something in the stack */\n',

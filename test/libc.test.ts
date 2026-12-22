@@ -42,6 +42,26 @@ describe('number formatting', () => {
 		].join('\n'));
 	});
 
+	it('rounds a float\'s exact value half to even, padded and signed', async () => {
+		expect(await lines(`
+			add(string.format('%.0f|%.0f|%.0f|%.1f|%.2f|%.2f|%.2f|%.f', 0.5, 1.5, 2.5, 0.25, 1.005, 0.125, 9.995, 99.5))
+			add(string.format('%6.2f|%06.2f|%06.2f|%f|%.2f|%.2f', -1.5, -1.5, 1/0, -0.0, -0.001, 2^-1074))
+			add(string.format('%.2f|%.9f|%.0f|%.2f', 2^53, 2^53 - 1, 2^63, 1e22))`)).toBe([
+			'0|2|2|0.2|1.00|0.12|9.99|100',
+			' -1.50|-01.50|   inf|-0.000000|-0.00|0.00',
+			'9007199254740992.00|9007199254740991.000000000|9223372036854775808|10000000000000000000000.00',
+		].join('\n'));
+	});
+
+	it('pads integers with zeros after the sign, at the limits too', async () => {
+		expect(await lines(`
+			add(string.format('%02d:%02d|%05d|%3d|%1d', 7, 12, -42, 12345, 0))
+			add(string.format('%d|%d|%x|%020X', math.mininteger, math.maxinteger, -1, math.mininteger))`)).toBe([
+			'07:12|-0042|12345|0',
+			'-9223372036854775808|9223372036854775807|ffffffffffffffff|00008000000000000000',
+		].join('\n'));
+	});
+
 	it('formats integers, characters, strings and pointers with string.format', async () => {
 		expect(await lines(`
 			add(string.format('%5d|%-5d|%05d|%+d|% d|%x|%X|%#o|%c|%.3s|%10.2s|%i|%u', 42, 42, 42, 42, 42, 255, 255, 8, 65, 'abcdef', 'xyz', -7, 7))
