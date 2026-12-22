@@ -28,7 +28,7 @@ const ENDPOINTS: Endpoint[] = [
 
 // Times batches of sequential requests to the app after a warm-up; workerd's clock has 1 ms steps and moves only
 // across I/O, so only a batch's total is meaningful
-const ROUNDS = 3;
+const ROUNDS = 6;
 const DRIVER = `
 export default {
 	async fetch(request, env) {
@@ -44,15 +44,11 @@ export default {
 		for (let i = 0; i < Math.min(50, requests); i++) {
 			await call();
 		}
-		const rounds = [];
-		for (let round = 0; round < ${ROUNDS}; round++) {
-			const start = performance.now();
-			for (let i = 0; i < requests; i++) {
-				await call();
-			}
-			rounds.push((performance.now() - start) / requests);
+		const start = performance.now();
+		for (let i = 0; i < requests; i++) {
+			await call();
 		}
-		return Response.json(rounds);
+		return Response.json((performance.now() - start) / requests);
 	},
 };`;
 
@@ -112,49 +108,54 @@ async function coldStart(dir: string): Promise<{ startup: number; first: number;
 	return { startup: start - created, first };
 }
 
-// The best mean time per request, in milliseconds, of each endpoint
-async function latency(dir: string): Promise<Record<string, number>> {
-	const mf = create(dir, true);
-	await mf.ready;
-	const kv = await mf.getKVNamespace('KV', 'app');
-	await kv.put('greeting', 'hi from kv');
-	const results: Record<string, number> = {};
-	for (const endpoint of ENDPOINTS) {
-		const response = await mf.dispatchFetch('https://driver.local/', {
-			method: 'POST',
-			body: JSON.stringify({ method: 'GET', ...endpoint }),
-		});
-		if (!response.ok) {
-			throw new Error(`${endpoint.name}: ${await response.text()}`);
-		}
-		results[endpoint.name] = Math.min(...(await response.json() as number[]));
+// The apps with each round's first one moved along, as the first to run in a round tends to measure faster
+function rotated(apps: string[], round: number): string[] {
+	const first = round % apps.length;
+	return [...apps.slice(first), ...apps.slice(0, first)];
+}
+
+// The best mean time per request, in milliseconds, of each endpoint of each app
+async function latencies(apps: string[]): Promise<Map<string, Record<string, number>>> {
+	const instances = new Map<string, Miniflare>();
+	for (const app of apps) {
+		const mf = create(path.join(OUT, app), true);
+		await mf.ready;
+		const kv = await mf.getKVNamespace('KV', 'app');
+		await kv.put('greeting', 'hi from kv');
+		instances.set(app, mf);
 	}
-	await mf.dispose();
+	const results = new Map(apps.map(app => [app, {} as Record<string, number>]));
+	for (const endpoint of ENDPOINTS) {
+		for (let round = 0; round < ROUNDS; round++) {
+			for (const app of rotated(apps, round)) {
+				const response = await instances.get(app)?.dispatchFetch('https://driver.local/', {
+					method: 'POST',
+					body: JSON.stringify({ method: 'GET', ...endpoint }),
+				});
+				const best = results.get(app);
+				if (!response?.ok || !best) {
+					throw new Error(`${app} ${endpoint.name}: ${await response?.text()}`);
+				}
+				best[endpoint.name] = Math.min(best[endpoint.name] ?? Infinity, await response.json() as number);
+			}
+		}
+	}
+	await Promise.all(instances.values().map(mf => mf.dispose()));
 	return results;
 }
 
 const apps = process.argv.slice(2).length > 0 ? process.argv.slice(2) : fs.readdirSync(OUT);
 const cold = new Map(apps.map(app => [app, { startup: [] as number[], first: [] as number[] }]));
-const timings = new Map<string, Record<string, number>>();
 
 // apps take turns in each round, so a change in the machine's load doesn't fall on one app
 for (let round = 0; round < COLD_SAMPLES; round++) {
-	for (const app of apps) {
+	for (const app of rotated(apps, round)) {
 		const sample = await coldStart(path.join(OUT, app));
 		cold.get(app)?.startup.push(sample.startup);
 		cold.get(app)?.first.push(sample.first);
 	}
 }
-for (let round = 0; round < 2; round++) {
-	for (const app of apps) {
-		const result = await latency(path.join(OUT, app));
-		const best = timings.get(app) ?? result;
-		for (const [name, mean] of Object.entries(result)) {
-			best[name] = Math.min(best[name] ?? mean, mean);
-		}
-		timings.set(app, best);
-	}
-}
+const timings = await latencies(apps);
 
 const report: Record<string, unknown> = {};
 const rows = [
