@@ -1,4 +1,5 @@
 // Generates the Worker's entry module: the Lua sources, the workers-lua library and the runtime that runs them.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -179,6 +180,16 @@ function writeIfChanged(file: string, data: Buffer): void {
 	}
 }
 
+// Random, so requests can't be made to collide in Lua's tables, and kept, so rebuilding unchanged sources changes nothing
+function hashSeed(outDir: string): number {
+	const file = path.join(outDir, 'hash-seed');
+	if (!fs.existsSync(file) || fs.statSync(file).size !== 4) {
+		fs.mkdirSync(outDir, { recursive: true });
+		fs.writeFileSync(file, crypto.randomBytes(4));
+	}
+	return fs.readFileSync(file).readUInt32LE();
+}
+
 export function toPosix(file: string): string {
 	return file.split(path.sep).join('/');
 }
@@ -314,7 +325,7 @@ export function buildWithConfig(options: BuildOptions, loaded?: LoadedConfig): B
 	if (options.snapshot ?? true) {
 		try {
 			// recorded with the lua.wasm the Worker runs, since the heap holds its function pointers
-			snapshot = snapshotRuntime(new WebAssembly.Module(fs.readFileSync(runtimeWasmFile)), Object.fromEntries(chunks), kernels);
+			snapshot = snapshotRuntime(new WebAssembly.Module(fs.readFileSync(runtimeWasmFile)), Object.fromEntries(chunks), kernels, hashSeed(path.dirname(outFile)));
 		} catch (error) {
 			snapshotError = error;
 		}

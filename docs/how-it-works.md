@@ -49,6 +49,7 @@ The Worker copies that memory in and replays the calls against its own globals, 
 
 - If a replayed call answers differently from the recording, the Worker fails with a `SnapshotMismatchError` rather than run on a heap that doesn't match.
 - `math.random` is seeded afresh in each isolate.
+- The snapshot holds the seed for Lua's string hashes. The build picks a random one, so requests can't be made to collide in your tables, and keeps it in `build/hash-seed`, so rebuilding unchanged sources gives the same snapshot.
 - `--no-snapshot` ships the modules' bytecode instead, for an 18 KB smaller upload and a slower first request.
 
 ## lua-core.wasm

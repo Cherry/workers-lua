@@ -29,16 +29,24 @@ interface Built {
 	kernels?: WebAssembly.Module;
 }
 
-// Builds a project and returns what its worker.js would import
-async function buildProject(main: string): Promise<Built> {
+function createProject(main: string): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workers-lua-'));
 	dirs.push(dir);
 	fs.mkdirSync(path.join(dir, 'src'));
 	fs.writeFileSync(path.join(dir, 'src', 'main.lua'), main);
+	return dir;
+}
+
+// Builds a project and returns what its worker.js would import
+async function buildIn(dir: string): Promise<Built> {
 	const result = await build({ root: dir });
 	expect(result.snapshot).toBe(true);
 	const kernels = result.kernelsFile ? new WebAssembly.Module(fs.readFileSync(result.kernelsFile)) : undefined;
 	return { wasmFile: result.wasmFile, snapshot: new Uint8Array(fs.readFileSync(result.dataFile)), kernels };
+}
+
+async function buildProject(main: string): Promise<Built> {
+	return buildIn(createProject(main));
 }
 
 function start({ wasmFile, snapshot, kernels }: Built): LuaWorker {
@@ -62,10 +70,18 @@ describe('snapshots', () => {
 		expect(JSON.parse(await get(start(built), 'http://localhost/hello/lua'))).toEqual({ greeting: 'Hello, lua', n: 10 });
 	});
 
-	it('produces identical bytes across repeated builds of the same sources', async () => {
-		const first = await buildProject('return { fetch = function() return \'same\' end }');
-		const second = await buildProject('return { fetch = function() return \'same\' end }');
+	it('produces identical bytes when a project is built again', async () => {
+		const dir = createProject('return { fetch = function() return \'same\' end }');
+		const first = await buildIn(dir);
+		const second = await buildIn(dir);
 		expect(Buffer.from(first.snapshot).equals(Buffer.from(second.snapshot))).toBe(true);
+	});
+
+	it('gives each project its own seed for string hashes', async () => {
+		const main = 'return { fetch = function() return \'same\' end }';
+		const first = await buildProject(main);
+		const second = await buildProject(main);
+		expect(Buffer.from(first.snapshot).equals(Buffer.from(second.snapshot))).toBe(false);
 	});
 
 	it('runs the main module\'s top level in each Worker, with math.random seeded afresh', async () => {

@@ -355,3 +355,25 @@ describe('Durable Object identity', () => {
 		expect(await third.bump()).toBe('third 2');
 	});
 });
+
+describe('string hashes', () => {
+	it('spread out keys that differ only in bits a weak hash cancels out', async () => {
+		// each 8 bytes is one of two blocks, which hashed the same whatever the seed when each word was only multiplied
+		const time = async (block: string) => {
+			const start = performance.now();
+			expect(await run(`
+				local t, n = {}, 0
+				for i = 0, 8191 do
+					local key = {}
+					for bit = 0, 12 do key[bit + 1] = (i >> bit) & 1 == 0 and 'aaaabbbb' or '${block}' end
+					t[table.concat(key)] = true
+				end
+				for _ in pairs(t) do n = n + 1 end
+				return tostring(n)`)).toBe('8192');
+			return performance.now() - start;
+		};
+		await time('aaacbbbd');
+		const ordinary = await time('aaacbbbd');
+		expect(await time(String.raw`aaa\xe1bbf\xe2`)).toBeLessThan((ordinary * 5) + 50);
+	});
+});
