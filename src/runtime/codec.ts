@@ -48,8 +48,15 @@ function isTable(value: unknown, deep: boolean): boolean {
 	return proto === Object.prototype || proto === null;
 }
 
+// The most bytes a key the reader remembers has, and how many it remembers (a power of two)
+const CACHED_KEY = 32;
+const KEY_CACHE = 256;
+
 // Reads a value Lua encoded
 export class Reader {
+	// recent keys by a hash of their bytes: rows of a table share theirs, and a new string for each costs more to make
+	// and to look up in the object
+	readonly #keys: string[] = Array.from({ length: KEY_CACHE }, () => '');
 	#bytes: Uint8Array = new Uint8Array(0);
 	#view: DataView = new DataView(new ArrayBuffer(0));
 	#at = 0;
@@ -60,6 +67,38 @@ export class Reader {
 		const value = this.#view.getUint32(this.#at, true);
 		this.#at += 4;
 		return value;
+	}
+
+	#key(): string {
+		const bytes = this.#bytes;
+		if (bytes[this.#at] !== TAG_STRING) {
+			return String(this.#value());
+		}
+		this.#at++;
+		const length = this.#u32();
+		const start = this.#at;
+		this.#at += length;
+		if (length === 0 || length > CACHED_KEY) {
+			return this.host.string(bytes, start, length);
+		}
+		let hash = length;
+		for (let i = 0; i < length; i++) {
+			hash = Math.imul(hash, 31) + (bytes[start + i] ?? 0);
+		}
+		const slot = (hash ^ (hash >>> 8)) & (KEY_CACHE - 1);
+		const cached = this.#keys[slot] ?? '';
+		// only ASCII keys can match, as other characters' codes aren't their bytes
+		let same = cached.length === length;
+		for (let i = 0; same && i < length; i++) {
+			// eslint-disable-next-line unicorn/prefer-code-point -- compared with bytes
+			same = cached.charCodeAt(i) === bytes[start + i];
+		}
+		if (same) {
+			return cached;
+		}
+		const key = this.host.string(bytes, start, length);
+		this.#keys[slot] = key;
+		return key;
 	}
 
 	#value(): unknown {
@@ -97,7 +136,7 @@ export class Reader {
 				const count = this.#u32();
 				const object: Record<string, unknown> = {};
 				for (let i = 0; i < count; i++) {
-					const key = String(this.#value());
+					const key = this.#key();
 					setOwn(object, key, this.#value());
 				}
 				return object;

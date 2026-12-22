@@ -935,3 +935,21 @@ describe('reading a method again', () => {
 			return first .. ' ' .. obj.pick(1, 2) .. ' ' .. obj.min(1, 2) .. ' ' .. obj.pick(1, 2)`)).toBe('2 2 1 2');
 	});
 });
+
+describe('object keys', () => {
+	it('keeps each key its own across many objects, whatever its bytes', async () => {
+		const names = Array.from({ length: 700 }, (_, i) => `k${i * 7919}`);
+		const odd = ['', '__proto__', 'é', 'Ã©', 'constructor', 'x'.repeat(32), 'x'.repeat(33), '1', '日本'];
+		const expected = Object.fromEntries([...names, ...odd].map(name => [name, `${name}!`]));
+		const text = await run(`${js}
+			local keys = js.tolua(g.JSON.parse([==[${JSON.stringify([...names, ...odd])}]==]))
+			local rows = {}
+			for i = 1, 3 do
+				rows[i] = {}
+				for _, key in ipairs(keys) do rows[i][key] = key .. '!' end
+			end
+			return worker.json.encode(rows)`);
+		const sorted = (value: object) => Object.entries(value).toSorted(([left], [right]) => (left < right ? -1 : 1));
+		expect((JSON.parse(text) as object[]).map(row => sorted(row))).toEqual(Array.from({ length: 3 }, () => sorted({ ...expected, ['__proto__']: '__proto__!' })));
+	});
+});
