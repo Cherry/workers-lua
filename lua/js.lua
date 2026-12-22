@@ -42,9 +42,7 @@ end
 local metatable = core.metatable
 metatable.__index = core.get
 metatable.__newindex = core.set
-metatable.__call = function(fn, ...)
-	return settle(call(fn, ...))
-end
+metatable.__call = core.invoke
 metatable.__len = core.len
 metatable.__tostring = core.tostring
 metatable.__eq = core.equals

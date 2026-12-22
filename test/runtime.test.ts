@@ -828,3 +828,60 @@ describe('the bridge\'s fast paths', () => {
 	});
 });
 
+
+describe('calls that wait', () => {
+	it('waits in a tail call, with varargs, in protected calls and in coroutines', async () => {
+		expect(await run(`${js}
+			local P = g.Promise
+			local function tail(v) return P:resolve(v) end
+			local function varargs(...) return P:resolve((select(2, ...))) end
+			local ok, err = pcall(function() return P:reject('no') end)
+			local co = coroutine.wrap(function(v) return coroutine.yield(tail(v)) end)
+			local first = co('c')
+			return table.concat({ tail('a'), varargs('x', 'b', 'y'), tostring(ok), err, first, co('d') }, ' ')`)).toBe('a b false no c d');
+	});
+
+	it('names the line that waits where Lua can\'t', async () => {
+		expect(await run(`${js}
+			local ok, err = pcall(table.sort, { 2, 1 }, function(a, b)
+				return g.Promise:resolve(a < b)
+			end)
+			return tostring(ok) .. ' ' .. err`)).toMatch(/^false .*:\d+: cannot wait for a JavaScript promise here/);
+	});
+});
+
+describe('reading a method again', () => {
+	it('gives the method the object has now', async () => {
+		expect(await run(`${js}
+			local a, b = js.new(g.Object), js.new(g.Object)
+			a.name, b.name = 'a', 'b'
+			local source = "return function() { return this.name + '%s' }"
+			local one = js.new(g.Function, source:format('1'))()
+			local two = js.new(g.Function, source:format('2'))()
+			a.f, b.f = one, one
+			local out = { a:f(), a:f(), b:f() }
+			local before = a.f
+			a.f = two
+			out[4], out[5], out[6] = a:f(), b:f(), before()
+			a.f = 5
+			out[7] = a.f
+			a.f = nil
+			out[8] = tostring(a.f)
+			return table.concat(out, ' ')`)).toBe('a1 a1 b1 a2 b1 a1 5 nil');
+	});
+
+	it('gives the right method when a getter reads another from the same object', async () => {
+		expect(await run(`${js}
+			local obj = js.new(g.Object)
+			local max, min = g.Math.max, g.Math.min
+			obj.min = min
+			obj.max = max
+			g.Object:defineProperty(obj, 'pick', { get = function()
+				local _ = obj.min
+				collectgarbage()
+				return max
+			end })
+			local first = obj.max(1, 2)
+			return first .. ' ' .. obj.pick(1, 2) .. ' ' .. obj.min(1, 2) .. ' ' .. obj.pick(1, 2)`)).toBe('2 2 1 2');
+	});
+});

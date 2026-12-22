@@ -21,6 +21,10 @@
 #include "lua.h"
 #include "lualib.h"
 
+#include "lgc.h"
+#include "lobject.h"
+#include "lstate.h"
+
 #define EXPORT(name) __attribute__((export_name(#name)))
 #define IMPORT(name) __attribute__((import_module("workers_lua"), import_name(#name)))
 
@@ -34,6 +38,8 @@ enum {
 	JS_LUA_FUNCTION = 5, /* a Lua function the host was given */
 	JS_THENABLE = 6,
 	JS_FUNCTION = 7,
+	/* the function get_ref_key() was told the object last gave, which Lua still holds */
+	JS_SAME = 8,
 	/*
 	** A result handed over without the host stack: one of the kinds above, with JS_INLINE set and above the low 8
 	** bits a boolean's value, a string's length (its bytes, or a number's double, in the scratch buffer), a ref's id
@@ -93,8 +99,11 @@ IMPORT(call) int32_t js_call(int32_t nargs);
 IMPORT(set) int32_t js_set(void);
 /* [value, constructor] -> [boolean] */
 IMPORT(instance_of) int32_t js_instance_of(void);
-/* [] -> [the property key (by its cache id) of a host value (by its ref)]; returns its kind, or -1 when it threw */
-IMPORT(get_ref_key) int32_t js_get_ref_key(int32_t ref, int32_t key);
+/*
+** [] -> [the property key (by its cache id) of a host value (by its ref)]; returns its kind, or -1 when it threw, or
+** JS_SAME, pushing nothing, when it is the value of the ref last (0 for none)
+*/
+IMPORT(get_ref_key) int32_t js_get_ref_key(int32_t ref, int32_t key, int32_t last);
 /* [] -> [a value encoded by encode()] */
 /* [args...] -> [result]: refs[fn].apply(refs[self] or undefined for -1, args); returns its kind, or -1 when it threw */
 IMPORT(call_ref) int32_t js_call_ref(int32_t fn, int32_t self, int32_t nargs);
@@ -132,19 +141,23 @@ IMPORT(release) void js_release(const int32_t *ids, int32_t count);
 
 typedef struct {
 	int32_t id;
-	/* whether the user value holds the object this function was read from, to call it as a method */
+	/* whether user value BOUND holds the object this function was read from, to call it as a method */
 	int32_t bound;
+	/* whether user value METHOD holds the last function read from this object */
+	int32_t method;
 } JsRef;
+
+#define BOUND 1
+#define METHOD 2
 
 static lua_State *mainL;
 /* Yielded ahead of a promise to have the host wait on it: its address is the marker */
 static char AWAIT;
 
 /* JsRef's metatable, compared by address, which is quicker than luaL_testudata's lookup by name */
-static char JSREF_KEY;
 /* the metatable marking a table that goes to JavaScript as an array, which arrays from JavaScript keep */
 static char ARRAY_KEY;
-static const void *jsrefmeta;
+static Table *jsrefmeta;
 
 /* Ids of collected JsRefs, released to the host in batches rather than one call each */
 #define RELEASE_BATCH 256
@@ -401,12 +414,17 @@ static void tojs(lua_State *L, int idx, int depth) {
 
 /* ---------------------------------------------------------------- JS -> Lua */
 
-static void newref(lua_State *L, int32_t id) {
-	JsRef *ref = lua_newuserdatauv(L, sizeof(JsRef), 1);
+/* Not inlined, as it has many callers and would add kilobytes */
+__attribute__((noinline)) static void newref(lua_State *L, int32_t id) {
+	JsRef *ref = lua_newuserdatauv(L, sizeof(JsRef), 2);
 	ref->id = id;
 	ref->bound = 0;
-	lua_rawgetp(L, LUA_REGISTRYINDEX, &JSREF_KEY);
-	lua_setmetatable(L, -2);
+	ref->method = 0;
+	/* as lua_setmetatable would, without finding the metatable in the registry, which keeps it, for every value */
+	Udata *u = uvalue(s2v(L->top.p - 1));
+	u->metatable = jsrefmeta;
+	luaC_objbarrier(L, u, jsrefmeta);
+	luaC_checkfinalizer(L, obj2gco(u), jsrefmeta);
 }
 
 static void pushnumber(lua_State *L, double n) {
@@ -591,7 +609,17 @@ static int core_get(lua_State *L) {
 	lua_Integer index;
 	if (lua_type(L, 2) == LUA_TSTRING) {
 		/* one call for the usual obj.name, rather than pushing the object and the key first */
-		type = js_get_ref_key(self->id, keyid(L, 2));
+		int32_t key = keyid(L, 2);
+		int32_t last = 0;
+		if (self->method) {
+			/* on the stack, since a getter can call Lua code that reads another method from this object */
+			lua_getiuservalue(L, 1, METHOD);
+			last = ((JsRef *)lua_touserdata(L, -1))->id;
+		}
+		type = js_get_ref_key(self->id, key, last);
+		if (type == JS_SAME) {
+			return 1;
+		}
 	} else if (lua_isinteger(L, 2) && (index = lua_tointeger(L, 2)) >= INT32_MIN && index <= INT32_MAX) {
 		type = js_get_ref_index(self->id, (double)index);
 	} else {
@@ -610,7 +638,11 @@ static int core_get(lua_State *L) {
 		JsRef *ref = lua_touserdata(L, -1);
 		ref->bound = 1;
 		lua_pushvalue(L, 1);
-		lua_setiuservalue(L, -2, 1);
+		lua_setiuservalue(L, -2, BOUND);
+		/* kept for the next read, as loops call one method again and again; it goes when the object does */
+		lua_pushvalue(L, -1);
+		lua_setiuservalue(L, 1, METHOD);
+		self->method = 1;
 	}
 	return 1;
 }
@@ -627,14 +659,14 @@ static int core_set(lua_State *L) {
 	return 0;
 }
 
-/* core.call(f, ...): calls f with this = the object it was read from, if any */
-static int core_call(lua_State *L) {
+/* Calls the JsRef at 1 with the arguments after it and this = the object it was read from, if any, as js_call_ref() */
+static int callref(lua_State *L) {
 	JsRef *ref = checkref(L, 1);
 	int top = lua_gettop(L);
 	int first = 2;
 	int32_t self = -1;
 	if (ref->bound) {
-		lua_getiuservalue(L, 1, 1);
+		lua_getiuservalue(L, 1, BOUND);
 		self = ((JsRef *)lua_touserdata(L, -1))->id;
 		/* obj:method(...) passes obj again as the first argument, perhaps read again: another JsRef for it */
 		if (top >= 2 && lua_rawequal(L, -1, 2)) {
@@ -650,7 +682,46 @@ static int core_call(lua_State *L) {
 	for (int i = first; i <= top; i++) {
 		tojs(L, i, 0);
 	}
-	return callresult(L, js_call_ref(ref->id, self, top - first + 1));
+	return js_call_ref(ref->id, self, top - first + 1);
+}
+
+/* core.call(f, ...): the result of f(...), and whether it's a promise to wait on */
+static int core_call(lua_State *L) {
+	return callresult(L, callref(L));
+}
+
+/* Finishes a call that waited, resumed with whether its promise resolved and what with */
+static int settled(lua_State *L, int status, lua_KContext ctx) {
+	(void)status;
+	(void)ctx;
+	if (!lua_toboolean(L, -2)) {
+		return lua_error(L);
+	}
+	return 1;
+}
+
+/* core.invoke(f, ...), JsValue's __call: the result of f(...), waited on when it's a promise, as js.lua's await waits */
+static int core_invoke(lua_State *L) {
+	int type = callref(L);
+	if (type < 0) {
+		return throwjs(L);
+	}
+	fromjsas(L, type);
+	if ((type & JS_KIND) != JS_THENABLE) {
+		return 1;
+	}
+	if (!lua_isyieldable(L)) {
+		return luaL_error(
+			L, "cannot wait for a JavaScript promise here: Lua cannot yield across C functions such as table.sort or string.gsub callbacks");
+	}
+	/* only the promise is left on the stack, so the wait doesn't keep the arguments */
+	lua_replace(L, 1);
+	lua_settop(L, 1);
+	lua_pushlightuserdata(L, &AWAIT);
+	lua_insert(L, 1);
+	/* owned: only this call has seen the promise (see wl_thread_resume) */
+	lua_pushboolean(L, 1);
+	return lua_yieldk(L, 3, 0, settled);
 }
 
 /* core.apply(f, this, ...): calls f with an explicit this */
@@ -931,7 +1002,7 @@ static int core_elements(lua_State *L) {
 static int core_len(lua_State *L) {
 	JsRef *self = checkref(L, 1);
 	lua_pushliteral(L, "length");
-	int type = js_get_ref_key(self->id, keyid(L, -1));
+	int type = js_get_ref_key(self->id, keyid(L, -1), 0);
 	lua_pop(L, 1);
 	if (type < 0) {
 		return throwjs(L);
@@ -996,6 +1067,15 @@ static void releaseref(JsRef *ref) {
 	}
 }
 
+/* For the collector (the patch to lgc.c): releases a JsRef, or returns 0 for another userdata, whose __gc is to run */
+int wl_collectref(const Udata *u) {
+	if (jsrefmeta == NULL || u->metatable != jsrefmeta) {
+		return 0;
+	}
+	releaseref((JsRef *)getudatamem(u));
+	return 1;
+}
+
 static int core_gc(lua_State *L) {
 	releaseref(lua_touserdata(L, 1));
 	return 0;
@@ -1006,6 +1086,7 @@ static const luaL_Reg core_functions[] = {
 	{"get", core_get},
 	{"set", core_set},
 	{"call", core_call},
+	{"invoke", core_invoke},
 	{"apply", core_apply},
 	{"new", core_new},
 	{"typeof", core_typeof},
@@ -1033,9 +1114,7 @@ static int luaopen_core(lua_State *L) {
 	luaL_newmetatable(L, JSREF);
 	lua_pushcfunction(L, core_gc);
 	lua_setfield(L, -2, "__gc");
-	jsrefmeta = lua_topointer(L, -1);
-	lua_pushvalue(L, -1);
-	lua_rawsetp(L, LUA_REGISTRYINDEX, &JSREF_KEY);
+	jsrefmeta = hvalue(s2v(L->top.p - 1));
 	lua_setfield(L, -2, "metatable");
 
 	lua_pushlightuserdata(L, &AWAIT);
@@ -1248,6 +1327,8 @@ EXPORT(wl_init) void wl_init(void) {
 	luaL_openlibs(mainL);
 	/* Workers keep modules alive and allocate per-request garbage, which generational GC collects without rescanning them */
 	lua_gc(mainL, LUA_GCGEN);
+	/* a Worker's heap is small, so collecting each time it grows by half, not by Lua's fifth, costs little memory */
+	lua_gc(mainL, LUA_GCPARAM, LUA_GCPMINORMUL, 50);
 	lua_newtable(mainL);
 	lua_rawsetp(mainL, LUA_REGISTRYINDEX, &KEY_CACHE);
 	lua_getfield(mainL, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
