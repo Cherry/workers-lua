@@ -64,6 +64,7 @@ const HOT = new Set([
 	'ltablib.c',
 	'ltm.c',
 	'lvm.c',
+	'sort.c',
 	'string.c',
 ]);
 
@@ -471,6 +472,17 @@ const PATCHES: Patch[] = [
 			[
 				'  last = luaL_optinteger(L, 4, last);\n  luaL_buffinit(L, &b);\n',
 				'  last = luaL_optinteger(L, 4, last);\n  if (wl_concatstrings(L, i, last, sep, lsep))\n    return 1;\n  luaL_buffinit(L, &b);\n',
+			],
+		],
+	},
+	{
+		file: 'ltablib.c',
+		why: 'sorts arrays of only integers, only floats or only strings, without a comparison function, as C values (csrc/sort.c)',
+		replacements: [
+			['static int sort (lua_State *L) {\n', 'int wl_sortplain (lua_State *L, lua_Integer count);\n\nstatic int sort (lua_State *L) {\n'],
+			[
+				'    lua_settop(L, 2);  /* make sure there are two arguments */\n    auxsort(',
+				'    lua_settop(L, 2);  /* make sure there are two arguments */\n    if (lua_isnil(L, 2) && wl_sortplain(L, n))\n      return 0;\n    auxsort(',
 			],
 		],
 	},

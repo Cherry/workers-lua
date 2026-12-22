@@ -829,6 +829,56 @@ describe('the bridge\'s fast paths', () => {
 });
 
 
+describe('sorting without a comparison function', () => {
+	it('orders integers, floats and strings as a comparison function does', async () => {
+		expect(await run(`${js}
+			local function less(a, b) return a < b end
+			local long = string.rep('k', 45)
+			local makers = {
+				integers = function(x) return x % 50 - 25 end,
+				extremes = function(x) return x % 2 == 0 and math.mininteger + x or math.maxinteger - x end,
+				floats = function(x) return (x % 50 - 25) / 4 end,
+				infinite = function(x) return x % 3 == 0 and 1/0 or x % 3 == 1 and -1/0 or x + 0.5 end,
+				numbers = function(x) return x % 2 == 0 and x or x + 0.5 end,
+				short = function(x) return 's' .. x % 50 end,
+				bytes = function(x) return string.char(x % 3, x % 256) end,
+				long = function(x) return long .. x % 50 end,
+				strings = function(x) return x % 2 == 0 and long .. x or 's' .. x end,
+			}
+			local wrong = {}
+			for name, make in pairs(makers) do
+				for _, n in ipairs({ 0, 1, 2, 7, 8, 9, 16, 17, 31, 100, 1000 }) do
+					local x, a, b = 7, {}, {}
+					for i = 1, n do
+						x = (x * 1103515245 + 12345) % 2147483648
+						a[i] = make(x >> 8)
+						b[i] = a[i]
+					end
+					table.sort(a)
+					table.sort(b, less)
+					for i = 1, n do
+						if a[i] ~= b[i] or #a ~= n then wrong[#wrong + 1] = name .. n break end
+					end
+				end
+			end
+			return 'wrong: ' .. table.concat(wrong, ',')`)).toBe('wrong: ');
+	});
+
+	it('leaves what it can\'t compare, and tables with metamethods, to Lua', async () => {
+		expect(await run(`${js}
+			local _, mixed = pcall(table.sort, { 1, 'a', 2 })
+			local _, tables = pcall(table.sort, { {}, {} })
+			local store = { 3, 1, 2 }
+			local proxy = setmetatable({}, {
+				__index = store, __len = function() return 3 end, __newindex = function(_, k, v) store[k] = v end,
+			})
+			table.sort(proxy)
+			pcall(table.sort, { 0/0, 1.5, 0/0, 0.5 })
+			return mixed:match('attempt to compare') .. ' ' .. tables:match('attempt to compare') .. ' ' .. table.concat(store, ',')`))
+			.toBe('attempt to compare attempt to compare 1,2,3');
+	});
+});
+
 describe('calls that wait', () => {
 	it('waits in a tail call, with varargs, in protected calls and in coroutines', async () => {
 		expect(await run(`${js}
