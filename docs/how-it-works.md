@@ -96,7 +96,7 @@ Anything else, such as a metamethod or a key a table lacks, goes to the interpre
 
 A call to a Lua function goes through the interpreter as well, so loops that mostly call Lua functions gain little.
 
-Loops over arrays and fields run about twice as fast as interpreted. Loops that spend their time making strings or tables, like `/strings` in the [benchmarks](performance.md), gain 15 to 25%.
+Loops over arrays and fields run about twice as fast as interpreted. Loops that spend their time making strings or tables, like `/strings` in the [benchmarks](performance.md), gain 20 to 30%.
 
 ## Patches to Lua
 
