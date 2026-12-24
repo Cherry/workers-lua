@@ -1,9 +1,12 @@
-// Compiles Lua functions with loops to wasm that does what the interpreter does, an instruction at a time, on the same
-// Lua stack (csrc/baseline.c runs it). Each instruction's common case is compiled inline or to a call into lua.wasm;
-// anything else returns the instruction's index, and the interpreter runs the function on from there. So compiled code
-// leaves the interpreter's semantics, errors and yields as they are, and only saves decoding and dispatching.
+// Compiles Lua functions to wasm that works on the same Lua stack as the interpreter (csrc/baseline.c runs it). Each
+// instruction's common case is compiled inline or to a call into lua.wasm. For anything else, compiled code returns the
+// instruction's index, and the interpreter runs the function on from there.
+//
+// Every write to a register goes to the Lua stack, so the interpreter, the collector and error handling can take over
+// anywhere. Wasm locals only cache registers, with what's known of their types, to save loading and checking them.
 import { functionName, protoNodes } from './analyze.js';
-import { OP, decode } from './opcodes.js';
+import { basicBlocks, structure } from './cfg.js';
+import { OP, decode, writes } from './opcodes.js';
 import {
 	F64,
 	FunctionBody,
@@ -12,13 +15,15 @@ import {
 } from './wasm.js';
 
 import type { Proto } from './bytecode.js';
+import type { Block, Structure } from './cfg.js';
 import type { Instruction } from './opcodes.js';
-import type { FuncType } from './wasm.js';
+import type { FuncType, ValType } from './wasm.js';
 
 /** What compiling needs of the module the functions go in. */
 export interface BaselineModule {
 	add: (type: FuncType, body: FunctionBody) => number;
 	imported: (name: string) => number;
+	typeIndex: (type: FuncType) => number;
 }
 
 export interface BaselineInfo {
@@ -30,56 +35,68 @@ export interface BaselineInfo {
 	slot: number;
 }
 
-// opcodes opcodes.ts leaves unnamed
-const GETTABUP = 11;
-const GETTABLE = 12;
-const GETI = 13;
-const GETFIELD = 14;
-const SETTABUP = 15;
-const SETTABLE = 16;
-const SETI = 17;
-const SETFIELD = 18;
-const NEWTABLE = 19;
-const LEN = 52;
-const CONCAT = 53;
-const VARARGPREP = 83;
+// Sets of types a register may hold
+const NIL = 0x01;
+const FALSE = 0x02;
+const TRUE = 0x04;
+const INT = 0x08;
+const FLOAT = 0x10;
+const SHORT = 0x20;
+const LONG = 0x40;
+const TABLE = 0x80;
+const OTHER = 0x1_00;
+const ANY = 0x1_FF;
+const FALSY = NIL | FALSE;
+const NUMBER = INT | FLOAT;
+const OBJECT = SHORT | LONG | TABLE | OTHER;
+// types whose value is all in the tag
+const TAG_ONLY = NIL | FALSE | TRUE;
 
-// tags, with the collectable bit where the value is an object (lobject.h)
-const T_NIL = 0x00;
-const T_FALSE = 0x01;
-const T_TRUE = 0x11;
-const T_INT = 0x03;
-const T_FLOAT = 0x13;
-const T_SHORT = 0x44;
-const T_LONG = 0x54;
-const T_TABLE = 0x45;
+// The tag of each type but OTHER, with the collectable bit where the value is an object (lobject.h)
+const TAGS = new Map([[NIL, 0x00], [FALSE, 0x01], [TRUE, 0x11], [INT, 0x03], [FLOAT, 0x13], [SHORT, 0x44], [LONG, 0x54], [TABLE, 0x45]]);
+const TAG_LUA_FUNCTION = 0x46;
 const COLLECTABLE = 0x40;
 const BLACK = 0x20;
 
 // layouts csrc/baseline.c checks
 const SLOT = 16;
 const TAG = 8;
+const L_TOP = 8;
+const L_CI = 16;
+const L_STACK_LAST = 20;
+const L_HOOKMASK = 116;
+const L_DEPTH = 120;
+const CI_TOP = 4;
+const CI_PREVIOUS = 8;
+const CI_NEXT = 12;
+const CI_SAVEDPC = 16;
 const CI_TRAP = 20;
+const CI_STATUS = 32;
 const CL_P = 12;
 const CL_UPVALS = 16;
+const P_NUMPARAMS = 6;
+const P_MAXSTACKSIZE = 8;
 const P_K = 48;
 const P_CODE = 52;
+const P_DIRECT = 92;
 const UPVAL_V = 8;
 const MARKED = 5;
 const TS_SHRLEN = 7;
 const TS_LNGLEN = 12;
 const TS_HASH = 8;
+const T_FLAGS = 6;
+// ltm.h's maskflags
+const METHOD_FLAGS = 0x3F;
 const T_LSIZENODE = 7;
+const T_ASIZE = 8;
+const T_ARRAY = 12;
 const T_NODE = 16;
+const T_METATABLE = 20;
 // Node: the value as a TValue, then the key's tag, the offset to the next node in the chain, and the key
 const NODE_SIZE = 24;
 const NODE_KEY_TAG = 9;
 const NODE_NEXT = 12;
 const NODE_KEY = 16;
-const T_ASIZE = 8;
-const T_ARRAY = 12;
-const T_METATABLE = 20;
-
 
 const WASM = {
 	unreachable: 0x00,
@@ -90,10 +107,11 @@ const WASM = {
 	end: 0x0B,
 	br: 0x0C,
 	brIf: 0x0D,
-	brTable: 0x0E,
 	return: 0x0F,
 	call: 0x10,
+	callIndirect: 0x11,
 	drop: 0x1A,
+	select: 0x1B,
 	i32Load: 0x28,
 	i64Load: 0x29,
 	f64Load: 0x2B,
@@ -126,19 +144,23 @@ const WASM = {
 	f64Ge: 0x66,
 	i32Add: 0x6A,
 	i32Sub: 0x6B,
+	i32Mul: 0x6C,
 	i32And: 0x71,
 	i32Or: 0x72,
-	i32Mul: 0x6C,
+	i32Xor: 0x73,
 	i32Shl: 0x74,
+	i32ShrU: 0x76,
 	i64Add: 0x7C,
 	i64Sub: 0x7D,
 	i64Mul: 0x7E,
 	i64DivS: 0x7F,
+	i64DivU: 0x80,
 	i64RemS: 0x81,
 	i64And: 0x83,
 	i64Or: 0x84,
 	i64Xor: 0x85,
 	i64Shl: 0x86,
+	i64ShrS: 0x87,
 	i64ShrU: 0x88,
 	f64Neg: 0x9A,
 	f64Floor: 0x9C,
@@ -150,11 +172,16 @@ const WASM = {
 	i64ExtendI32S: 0xAC,
 	i64ExtendI32U: 0xAD,
 	f64ConvertI64S: 0xB9,
+	i64ReinterpretF64: 0xBD,
+	f64ReinterpretI64: 0xBF,
 } as const;
 
 const VOID = 0x40;
 
-// the function's parameters and the locals every compiled function has
+// csrc/baseline.c's BASE_RETURNED
+const RETURNED = -3;
+
+// the function's parameters, and the locals every compiled function has
 const STATE = 0;
 const CI = 1;
 const PC = 2;
@@ -162,12 +189,72 @@ const BASE = 3;
 const CONSTANTS = 4;
 const CODE = 5;
 const CL = 6;
+// scratch locals, each only used within an instruction
+const POINTER = 7;
+const AUX = 8;
+const ARRAY = 9;
+const NODE = 9;
+const NEXT = 10;
+const SCRATCH_TAG = 11;
+const INT_X = 12;
+const INT_Y = 13;
+const INT_Z = 14;
+const FLOAT_X = 15;
+const FLOAT_Y = 16;
+const FIXED_LOCALS: ValType[] = [I32, I32, I32, I32, I32, I32, I32, I32, I32, I64, I64, I64, F64, F64];
 
-/** Where a value is: a register or constant, at an offset from a local holding an address. */
+// csrc/baseline.c's MAXDEPTH
+const MAX_DEPTH = 160;
+
+const COMPILED_TYPE: FuncType = { params: [I32, I32, I32], results: [I32] };
+
+// past this many instructions a function stays interpreted, as V8 takes long to compile a huge function
+const MAX_CODE = 6000;
+
+// past this many instructions a function without a loop does, too: it's likelier a handler that runs once a request than
+// something called often, and compiled code is several times its bytecode's size
+const MAX_STRAIGHT_CODE = 64;
+
+/** What's known of a register at a point in the code. */
+interface Known {
+	/** the types it may hold */
+	mask: number;
+	/** whether its locals hold it: an f64 for a float, else an i64, with an i32 tag when the mask has more than one */
+	cached: boolean;
+	/** the integer it holds */
+	constant?: bigint;
+}
+
+type State = Known[];
+
+const UNKNOWN: Known = { mask: ANY, cached: false };
+
+/** A TValue in memory, at an offset from a local holding an address. */
 interface Ref {
 	local: number;
 	offset: number;
 }
+
+type Source = Ref | { register: number; };
+
+type Operand = { register: number; } | { int?: bigint; float: number; };
+
+interface Edge {
+	to: number;
+	state: State;
+	/** what to do on the way there, from 'state' */
+	action?: () => void;
+	/** the fields found by then, for a block that's only entered this way */
+	nodes: Map<string, number>;
+}
+
+type Exit =
+	| { kind: 'none'; }
+	| { kind: 'jump'; edge: Edge; }
+	/** a branch on the i32 left on the stack */
+	| { kind: 'branch'; taken: Edge; fall: Edge; };
+
+type Context = { kind: 'if'; block?: undefined; } | { kind: 'loop' | 'block'; block: number; };
 
 type IntOp = 'add' | 'sub' | 'mul' | 'mod' | 'idiv' | 'band' | 'bor' | 'bxor' | 'shl' | 'shr';
 type FloatOp = 'add' | 'sub' | 'mul' | 'mod' | 'idiv' | 'div' | 'pow';
@@ -205,1641 +292,2299 @@ const ARITH_K: Record<number, number> = {
 	[OP.BXORK]: OP.BXOR,
 };
 
+// The instructions that leave every table's nodes where they are, unless a slow case runs other code
+const KEEPS_NODES = new Set<number>([
+	OP.MOVE,
+	OP.LOADI,
+	OP.LOADF,
+	OP.LOADK,
+	OP.LOADKX,
+	OP.LOADFALSE,
+	OP.LOADTRUE,
+	OP.LOADNIL,
+	OP.GETUPVAL,
+	OP.SETUPVAL,
+	OP.GETTABUP,
+	OP.GETTABLE,
+	OP.GETI,
+	OP.GETFIELD,
+	OP.SETTABUP,
+	OP.SETTABLE,
+	OP.SETI,
+	OP.SETFIELD,
+	OP.NOT,
+	OP.LEN,
+	OP.ADDI,
+	OP.SHLI,
+	OP.SHRI,
+	OP.UNM,
+	OP.BNOT,
+	...Object.keys(ARITH).map(Number),
+	...Object.keys(ARITH_K).map(Number),
+]);
+
 const INT_WASM: Partial<Record<IntOp, number>> = { add: WASM.i64Add, sub: WASM.i64Sub, mul: WASM.i64Mul, band: WASM.i64And, bor: WASM.i64Or, bxor: WASM.i64Xor };
 const FLOAT_WASM: Partial<Record<FloatOp, number>> = { add: WASM.f64Add, sub: WASM.f64Sub, mul: WASM.f64Mul, div: WASM.f64Div };
 
-/** The jump an instruction makes besides going on to the next, or undefined. */
-function branchTarget(code: Uint32Array, pc: number, i: Instruction): number | undefined {
+const COMPARES: Record<number, [int: number, float: number]> = {
+	[OP.EQ]: [WASM.i64Eq, WASM.f64Eq],
+	[OP.LT]: [WASM.i64LtS, WASM.f64Lt],
+	[OP.LE]: [WASM.i64LeS, WASM.f64Le],
+	[OP.EQI]: [WASM.i64Eq, WASM.f64Eq],
+	[OP.LTI]: [WASM.i64LtS, WASM.f64Lt],
+	[OP.LEI]: [WASM.i64LeS, WASM.f64Le],
+	[OP.GTI]: [WASM.i64GtS, WASM.f64Gt],
+	[OP.GEI]: [WASM.i64GeS, WASM.f64Ge],
+};
+
+// The wasm alignment (as a power of 2) of each load and store wider than a byte
+const ALIGN: Record<number, number> = { [WASM.i32Load]: 2, [WASM.i32Store]: 2, [WASM.i64Load]: 3, [WASM.i64Store]: 3, [WASM.f64Load]: 3, [WASM.f64Store]: 3 };
+
+/** The low 5 bits of the tags a mask allows, as a set of bits, for testing a tag with one shift. */
+function tagBits(mask: number): number {
+	let listed = 0;
+	let allowed = 0;
+	for (const [type, tag] of TAGS) {
+		const bit = 1 << (tag & 31);
+		listed |= bit;
+		if ((mask & type) !== 0) {
+			allowed |= bit;
+		}
+	}
+	return (mask & OTHER) === 0 ? allowed : allowed | ~listed;
+}
+
+interface Reads {
+	/** registers an instruction checks or computes with, which are worth having in locals */
+	values: number[];
+	/** a run of registers it leaves to a helper, from one on */
+	run?: [from: number, count: number];
+}
+
+function reads(code: Uint32Array, pc: number): Reads {
+	const i = decode(code[pc] ?? 0);
+	const value = i.k ? [] : [i.c];
 	switch (i.op) {
-		case OP.JMP: {
-			return pc + 1 + i.sj;
+		case OP.MOVE:
+		case OP.GETI:
+		case OP.GETFIELD:
+		case OP.SELF:
+		case OP.ADDI:
+		case OP.SHLI:
+		case OP.SHRI:
+		case OP.UNM:
+		case OP.BNOT:
+		case OP.NOT:
+		case OP.LEN:
+		case OP.TESTSET: {
+			return { values: [i.b] };
 		}
-		case OP.LFALSESKIP: {
-			return pc + 2;
+		case OP.GETTABLE: {
+			return { values: [i.b, i.c] };
 		}
-		case OP.FORPREP: {
-			return pc + i.bx + 2;
+		case OP.SETUPVAL:
+		case OP.EQK:
+		case OP.EQI:
+		case OP.LTI:
+		case OP.LEI:
+		case OP.GTI:
+		case OP.GEI:
+		case OP.TEST: {
+			return { values: [i.a] };
 		}
-		case OP.FORLOOP:
+		case OP.SETTABUP: {
+			return { values: value };
+		}
+		case OP.SETTABLE: {
+			return { values: [i.a, i.b, ...value] };
+		}
+		case OP.SETI:
+		case OP.SETFIELD: {
+			return { values: [i.a, ...value] };
+		}
+		case OP.EQ:
+		case OP.LT:
+		case OP.LE: {
+			return { values: [i.a, i.b] };
+		}
+		case OP.FORPREP:
+		case OP.FORLOOP: {
+			return { values: [i.a, i.a + 1, i.a + 2] };
+		}
 		case OP.TFORLOOP: {
-			return pc + 1 - i.bx;
+			return { values: [i.a + 3] };
 		}
-		case OP.TFORPREP: {
-			return pc + 1 + i.bx;
+		case OP.CONCAT: {
+			return { values: [], run: [i.a, i.b] };
+		}
+		case OP.CALL:
+		case OP.TAILCALL: {
+			return { values: [], run: [i.a, i.b === 0 ? Infinity : i.b] };
+		}
+		case OP.RETURN: {
+			return { values: [], run: [i.a, i.b === 0 ? Infinity : i.b - 1] };
+		}
+		case OP.RETURN1:
+		case OP.TBC: {
+			return { values: [], run: [i.a, 1] };
+		}
+		case OP.SETLIST: {
+			const count = ((code[pc] ?? 0) >>> 16) & 0x3F;
+			return { values: [], run: [i.a, count === 0 ? Infinity : count + 1] };
+		}
+		case OP.TFORPREP:
+		case OP.TFORCALL: {
+			return { values: [], run: [i.a, 4] };
 		}
 		default: {
-			if (i.op >= OP.EQ && i.op <= OP.TESTSET) {
-				// a test's next instruction is the jump it takes or skips
-				return pc + 2 + decode(code[pc + 1] ?? 0).sj;
+			if (ARITH[i.op]) {
+				return { values: [i.b, i.c] };
 			}
-			return undefined;
+			return { values: ARITH_K[i.op] === undefined ? [] : [i.b] };
 		}
 	}
 }
 
-/** Whether a function is worth compiling: it loops, so its instructions run more than once a call. */
-function loops(proto: Proto): boolean {
-	return proto.code.some((word) => {
-		const i = decode(word);
-		return i.op === OP.FORLOOP || i.op === OP.TFORLOOP || (i.op === OP.JMP && i.sj < 0);
-	});
+function targets({ term }: Block): number[] {
+	switch (term.kind) {
+		case 'goto': {
+			return [term.to];
+		}
+		case 'test': {
+			return [term.taken, term.fall];
+		}
+		case 'forprep': {
+			return [term.enter, term.skip];
+		}
+		case 'forloop':
+		case 'tforloop': {
+			return [term.again, term.exit];
+		}
+		default: {
+			return [];
+		}
+	}
+}
+
+interface Loop {
+	blocks: Set<number>;
+	/** the headers of the loops directly in it */
+	inner: number[];
+}
+
+/** Each loop by its header, and the headers of the outermost ones. */
+function findLoops(successors: Map<number, number[]>, shape: Structure): { loops: Map<number, Loop>; outer: number[]; } {
+	const position = (block: number) => shape.rpo.get(block) ?? -1;
+	const predecessors = new Map<number, number[]>(shape.order.map(block => [block, []]));
+	for (const from of shape.order) {
+		for (const to of successors.get(from) ?? []) {
+			predecessors.get(to)?.push(from);
+		}
+	}
+	const loops = new Map<number, Loop>();
+	for (const header of shape.loopHeaders) {
+		const blocks = new Set([header]);
+		const pending = (predecessors.get(header) ?? []).filter(from => position(from) >= position(header));
+		while (pending.length > 0) {
+			const block = pending.pop() ?? header;
+			if (blocks.has(block)) {
+				continue;
+			}
+
+			blocks.add(block);
+			pending.push(...(predecessors.get(block) ?? []));
+		}
+		loops.set(header, { blocks, inner: [] });
+	}
+	const outer: number[] = [];
+	for (const header of loops.keys()) {
+		// the smallest other loop it's in
+		let parent: Loop | undefined;
+		for (const [other, loop] of loops) {
+			if (other !== header && loop.blocks.has(header) && (!parent || loop.blocks.size < parent.blocks.size)) {
+				parent = loop;
+			}
+		}
+		if (parent) {
+			parent.inner.push(header);
+		} else {
+			outer.push(header);
+		}
+	}
+	return { loops, outer };
 }
 
 class FunctionCompiler {
-	readonly #body = new FunctionBody(3);
 	readonly #code: Uint32Array;
-	readonly #leaders: number[];
-	readonly #blockAt = new Map<number, number>();
-	#block = 0;
-	// blocks and ifs opened inside the current block's code
-	#depth = 0;
-	// whether the code emitted so far can't fall through to the next instruction
-	#ended = false;
-	readonly #i32: number[];
-	readonly #i64: number[];
-	readonly #f64: number[];
+	readonly #blocks: Block[];
+	// a block of its own for where compiled code is entered
+	readonly #entry: number;
+	// registers closures capture, which other code can write, so locals can't cache them
+	readonly #captured = new Set<number>();
+	// the registers read later, at each block's start
+	readonly #live = new Map<number, Set<number>>();
+	// the registers each loop computes with, which are in locals from its header on
+	readonly #wanted = new Map<number, Set<number>>();
+	// each block's state at its start
+	readonly #states = new Map<number, State>();
+	// which of the closure's addresses the code uses
+	readonly #uses = { constants: false, code: false, closure: false };
+	#loops = new Map<number, Loop>();
+	#outer: number[] = [];
+	#shape: Structure | undefined;
+	#body = new FunctionBody(3);
+	#locals = new Map<string, number>();
+	#state: State = [];
+	// locals with the node of a field found before in the block, by its table's register and its key, or 0 after code ran
+	// that may have moved it
+	#nodes = new Map<string, number>();
+	#inherited = new Map<number, Map<string, number>>();
 
 	constructor(readonly proto: Proto, readonly module: BaselineModule) {
 		this.#code = proto.code;
-		const body = this.#body;
-		for (const local of [BASE, CONSTANTS, CODE, CL]) {
-			if (body.local(I32) !== local) {
-				throw new Error('locals out of order');
+		this.#blocks = basicBlocks(proto.code);
+		this.#entry = this.#blocks.length;
+		this.#blocks.push({ id: this.#entry, start: 0, body: [], term: { kind: 'goto', to: 0 } });
+		for (const child of proto.protos) {
+			for (const upvalue of child.upvalues) {
+				if (upvalue.instack) {
+					this.#captured.add(upvalue.idx);
+				}
 			}
 		}
-		this.#i32 = [body.local(I32), body.local(I32), body.local(I32), body.local(I32)];
-		this.#i64 = [body.local(I64), body.local(I64), body.local(I64)];
-		this.#f64 = [body.local(F64), body.local(F64)];
-		this.#leaders = this.#findLeaders();
-		for (const [index, pc] of this.#leaders.entries()) {
-			this.#blockAt.set(pc, index);
+		this.#findLive();
+	}
+
+	// ---- analysis of the bytecode
+
+	#instructions({ body, term }: Block): number[] {
+		return term.kind === 'goto' ? body : [...body, term.pc];
+	}
+
+	// Being wrong about which registers are live only costs speed, since the Lua stack always holds them all
+	#findLive(): void {
+		const size = this.proto.maxstacksize;
+		let changed = true;
+		while (changed) {
+			changed = false;
+			for (const block of this.#blocks.toReversed()) {
+				const live = new Set(targets(block).flatMap(next => [...(this.#live.get(next) ?? [])]));
+				for (const pc of this.#instructions(block).toReversed()) {
+					const [first, last] = writes(this.#code, pc) ?? [0, -1];
+					for (let register = first; register <= Math.min(last, size - 1); register++) {
+						live.delete(register);
+					}
+					const { values, run } = reads(this.#code, pc);
+					const [from, count] = run ?? [0, 0];
+					for (const register of values) {
+						live.add(register);
+					}
+					for (let register = from; register < Math.min(from + count, size); register++) {
+						live.add(register);
+					}
+				}
+				if (live.size === this.#live.get(block.id)?.size) {
+					continue;
+				}
+
+				this.#live.set(block.id, live);
+				changed = true;
+			}
 		}
 	}
 
-	// Where blocks start: wherever the interpreter may come back in, and wherever compiled code jumps
-	#findLeaders(): number[] {
-		const code = this.#code;
-		const leaders = new Set<number>([0]);
-		for (let pc = 0; pc < code.length; pc++) {
-			const i = decode(code[pc] ?? 0);
-			const target = branchTarget(code, pc, i);
-			if (target !== undefined) {
-				leaders.add(target);
-				leaders.add(pc + (i.op >= OP.EQ && i.op <= OP.TESTSET ? 2 : 1));
+	#findWanted(): void {
+		for (const [header, { blocks }] of this.#loops) {
+			const wanted = new Set<number>();
+			for (const id of blocks) {
+				const block = this.#blocks[id];
+				for (const pc of block ? this.#instructions(block) : []) {
+					for (const register of reads(this.#code, pc).values) {
+						wanted.add(register);
+					}
+				}
 			}
-			if ([OP.CALL, VARARGPREP, OP.TFORCALL].includes(i.op)) {
-				leaders.add(pc + 1);
-			}
+			this.#wanted.set(header, wanted);
 		}
-		return [...leaders].filter(pc => pc < code.length).toSorted((left, right) => left - right);
 	}
 
-	// The closure's prototype, constants and code, from the closure address left on the stack
-	#cl(): void {
-		const body = this.#body;
-		body.set(CL);
-		body.get(CL).byte(WASM.i32Load).u32(2)
-			.u32(CL_P)
-			.set(this.#i32[0] ?? 0);
-		body.get(this.#i32[0] ?? 0).byte(WASM.i32Load).u32(2)
-			.u32(P_K)
-			.set(CONSTANTS);
-		body.get(this.#i32[0] ?? 0).byte(WASM.i32Load).u32(2)
-			.u32(P_CODE)
-			.set(CODE);
+	// ---- emitting
+
+	#op(...ops: number[]): this {
+		this.#body.byte(...ops);
+		return this;
 	}
 
-	#reg(register: number): Ref {
+	#get(local: number): this {
+		this.#body.get(local);
+		return this;
+	}
+
+	#set(local: number): this {
+		this.#body.set(local);
+		return this;
+	}
+
+	#i32(value: number): this {
+		this.#body.byte(WASM.i32Const).s32(value);
+		return this;
+	}
+
+	#i64(value: bigint): this {
+		this.#body.byte(WASM.i64Const).s64(value);
+		return this;
+	}
+
+	#f64(value: number): this {
+		this.#body.byte(WASM.f64Const).f64(value);
+		return this;
+	}
+
+	// A load from, or store to, an offset from the address on the stack
+	#memory(op: number, offset: number): this {
+		this.#body.byte(op).u32(ALIGN[op] ?? 0).u32(offset);
+		return this;
+	}
+
+	#br(depth: number): this {
+		this.#body.byte(WASM.br).u32(depth);
+		return this;
+	}
+
+	#brIf(depth: number): this {
+		this.#body.byte(WASM.brIf).u32(depth);
+		return this;
+	}
+
+	#call(name: string): this {
+		this.#body.byte(WASM.call).u32(this.module.imported(name));
+		return this;
+	}
+
+	// The start of a call to a helper that may raise an error or run other code: the state, the frame, and what the
+	// interpreter would have in ci->u.l.savedpc
+	#helper(next: number): this {
+		this.#uses.code = true;
+		return this.#get(STATE).#get(CI).#get(CODE)
+			.#i32(next * 4)
+			.#op(WASM.i32Add);
+	}
+
+	#address(ref: Ref): this {
+		this.#get(ref.local);
+		if (ref.offset !== 0) {
+			this.#i32(ref.offset).#op(WASM.i32Add);
+		}
+		return this;
+	}
+
+	#slot(register: number): Ref {
 		return { local: BASE, offset: register * SLOT };
 	}
 
 	#constant(index: number): Ref {
+		this.#uses.constants = true;
 		return { local: CONSTANTS, offset: index * SLOT };
 	}
 
-	// R[C], or K[C] when the instruction's k flag is set
-	#rk(i: Instruction): Ref {
-		return i.k ? this.#constant(i.c) : this.#reg(i.c);
+	// Gives the function to the interpreter, from the instruction at pc
+	#bail(pc: number): this {
+		return this.#i32(pc).#op(WASM.return);
 	}
 
-	#tag(ref: Ref): this {
-		this.#body.get(ref.local).byte(WASM.i32Load8U).u32(0)
-			.u32(ref.offset + TAG);
-		return this;
+	// The same when the i32 on the stack isn't zero
+	#bailIf(pc: number): this {
+		return this.#op(WASM.if, VOID).#bail(pc).#op(WASM.end);
 	}
 
-	#int(ref: Ref): this {
-		this.#body.get(ref.local).byte(WASM.i64Load).u32(3)
-			.u32(ref.offset);
-		return this;
+	#reloadBase(): this {
+		return this.#get(CI).#memory(WASM.i32Load, 0).#i32(SLOT)
+			.#op(WASM.i32Add)
+			.#set(BASE);
 	}
 
-	#float(ref: Ref): this {
-		this.#body.get(ref.local).byte(WASM.f64Load).u32(3)
-			.u32(ref.offset);
-		return this;
-	}
-
-	#pointer(ref: Ref): this {
-		this.#body.get(ref.local).byte(WASM.i32Load).u32(2)
-			.u32(ref.offset);
-		return this;
-	}
-
-	#address(ref: Ref): this {
-		const body = this.#body;
-		body.get(ref.local);
-		if (ref.offset !== 0) {
-			body.byte(WASM.i32Const).s32(ref.offset).byte(WASM.i32Add);
+	// After a helper that ran other code: the stack may have moved, and debug.sethook and debug.setlocal ask for the
+	// interpreter
+	#afterCode(next: number): this {
+		for (const local of this.#nodes.values()) {
+			this.#i32(0).#set(local);
 		}
-		return this;
+		return this.#reloadBase().#get(CI).#memory(WASM.i32Load, CI_TRAP)
+			.#bailIf(next);
 	}
 
-	// Stores the i64 or f64 that emit leaves, and a tag
-	#store(ref: Ref, type: typeof I64 | typeof F64, tag: number, emit: () => void): void {
-		const body = this.#body;
-		body.get(ref.local);
-		emit();
-		body.byte(type === I64 ? WASM.i64Store : WASM.f64Store).u32(3).u32(ref.offset);
-		this.#setTag(ref, tag);
+	// ---- registers
+
+	#known(register: number): Known {
+		return this.#state[register] ?? UNKNOWN;
 	}
 
-	#setTag(ref: Ref, tag: number): void {
-		this.#body.get(ref.local).byte(WASM.i32Const).s32(tag)
-			.byte(WASM.i32Store8)
-			.u32(0)
-			.u32(ref.offset + TAG);
+	#local(register: number, type: ValType): number {
+		return this.#namedLocal(`${register}:${type}`, type);
 	}
 
-	#copy(to: Ref, from: Ref): void {
-		const body = this.#body;
-		body.get(to.local);
-		this.#int(from);
-		body.byte(WASM.i64Store).u32(3).u32(to.offset);
-		body.get(to.local);
-		this.#tag(from);
-		body.byte(WASM.i32Store8).u32(0).u32(to.offset + TAG);
-	}
-
-	// The address of 'ci->u.l.savedpc' the interpreter keeps while it runs the instruction at pc: the next one
-	#savedpc(pc: number): void {
-		this.#body.get(CODE).byte(WASM.i32Const).s32((pc + 1) * 4)
-			.byte(WASM.i32Add);
-	}
-
-	#call(name: string): void {
-		this.#body.byte(WASM.call).u32(this.module.imported(name));
-	}
-
-	#bail(pc: number): void {
-		this.#body.byte(WASM.i32Const).s32(pc).byte(WASM.return);
-	}
-
-	// Gives the instruction to the interpreter when the i32 on the stack is zero
-	#bailIfZero(pc: number): void {
-		const body = this.#body;
-		body.byte(WASM.i32Eqz, WASM.if, VOID);
-		this.#bail(pc);
-		body.byte(WASM.end);
-	}
-
-	// Base again, after a call that may have moved the stack
-	#reloadBase(): void {
-		this.#body.get(CI).byte(WASM.i32Load).u32(2)
-			.u32(0)
-			.byte(WASM.i32Const)
-			.s32(SLOT)
-			.byte(WASM.i32Add)
-			.set(BASE);
-	}
-
-	#if(): void {
-		this.#body.byte(WASM.if, VOID);
-		this.#depth++;
-	}
-
-	#else(): void {
-		this.#body.byte(WASM.else);
-	}
-
-	#end(): void {
-		this.#body.byte(WASM.end);
-		this.#depth--;
-	}
-
-	#jump(target: number): void {
-		const body = this.#body;
-		const index = this.#blockAt.get(target);
-		if (index === undefined) {
-			throw new Error(`no block at ${target}`);
+	#namedLocal(key: string, type: ValType): number {
+		let local = this.#locals.get(key);
+		if (local === undefined) {
+			local = this.#body.local(type);
+			this.#locals.set(key, local);
 		}
-		if (index > this.#block) {
-			body.byte(WASM.br).u32(this.#depth + (index - this.#block - 1));
-		} else {
-			body.byte(WASM.i32Const).s32(target).set(PC);
-			body.byte(WASM.br).u32(this.#depth + (this.#leaders.length - 1 - this.#block));
+		return local;
+	}
+
+	#know(register: number, mask: number, cached: boolean, constant?: bigint): void {
+		this.#state[register] = { mask, cached: cached && !this.#captured.has(register), constant };
+	}
+
+	// Registers from 'first' up are free, or hold what a call left there
+	#forgetFrom(first: number): void {
+		for (let register = first; register < this.proto.maxstacksize; register++) {
+			this.#state[register] = UNKNOWN;
 		}
 	}
 
-	// A jump back, which first lets the interpreter run a hook set meanwhile (as luaV_execute's updatetrap does)
-	#jumpBack(target: number): void {
-		const body = this.#body;
-		body.get(CI).byte(WASM.i32Load).u32(2)
-			.u32(CI_TRAP);
-		body.byte(WASM.if, VOID);
-		this.#bail(target);
-		body.byte(WASM.end);
-		this.#jump(target);
+	// Other code ran, if only a finalizer, and may have written the registers closures capture
+	#forgetCaptured(): void {
+		for (const register of this.#captured) {
+			this.#state[register] = UNKNOWN;
+		}
 	}
 
-	#goto(target: number): void {
-		if (target < 0 || this.#blockAt.get(target) === undefined) {
-			this.#bail(target);
+	// Loads a register's locals from the Lua stack, as they are for a mask
+	#load(register: number, mask: number): void {
+		const { local, offset } = this.#slot(register);
+		if (mask === FLOAT) {
+			this.#get(local).#memory(WASM.f64Load, offset).#set(this.#local(register, F64));
 			return;
 		}
-		const index = this.#blockAt.get(target) ?? 0;
-		if (index <= this.#block) {
-			this.#jumpBack(target);
-		} else {
-			this.#jump(target);
+		if (!TAGS.has(mask)) {
+			this.#get(local).#memory(WASM.i32Load8U, offset + TAG).#set(this.#local(register, I32));
+		}
+		if ((mask & ~TAG_ONLY) !== 0) {
+			this.#get(local).#memory(WASM.i64Load, offset).#set(this.#local(register, I64));
 		}
 	}
 
-	// Jumps to 'target' when the i32 on the stack is k (as 1 or 0), else to pc + 2, past the test's jump
-	#condJump(pc: number, expected: boolean, target: number): void {
-		if (!expected) {
-			this.#body.byte(WASM.i32Eqz);
+	/** Has a register in locals from here on, so only outside wasm's ifs and blocks. */
+	#cache(register: number): void {
+		const { mask, cached, constant } = this.#known(register);
+		if (!cached && !this.#captured.has(register)) {
+			this.#load(register, mask);
+			this.#know(register, mask, true, constant);
 		}
-		this.#if();
-		this.#goto(target);
-		this.#end();
-		this.#goto(pc + 2);
-		this.#ended = true;
 	}
 
-	// Compiles the instruction at pc, returning the next one's
-	#instruction(pc: number): number {
-		const i = decode(this.#code[pc] ?? 0);
-		const body = this.#body;
-		const ra = this.#reg(i.a);
-		switch (i.op) {
-			case OP.MOVE: {
-				this.#copy(ra, this.#reg(i.b));
-				return pc + 1;
+	#mask(source: Source): number {
+		return 'register' in source ? this.#known(source.register).mask : ANY;
+	}
+
+	// The register's place in memory, unless locals hold it
+	#uncached(source: Source): Ref | undefined {
+		if (!('register' in source)) {
+			return source;
+		}
+		return this.#known(source.register).cached ? undefined : this.#slot(source.register);
+	}
+
+	#pushTag(source: Source): this {
+		const tag = TAGS.get(this.#mask(source));
+		if (tag !== undefined) {
+			return this.#i32(tag);
+		}
+		const ref = this.#uncached(source);
+		if (ref) {
+			return this.#get(ref.local).#memory(WASM.i32Load8U, ref.offset + TAG);
+		}
+		return this.#get(this.#local((source as { register: number; }).register, I32));
+	}
+
+	// The value's 8 bytes: an integer, or whatever else it holds
+	#pushBits(source: Source): this {
+		const ref = this.#uncached(source);
+		if (ref) {
+			return this.#get(ref.local).#memory(WASM.i64Load, ref.offset);
+		}
+		const { register } = source as { register: number; };
+		if (this.#known(register).mask === FLOAT) {
+			return this.#get(this.#local(register, F64)).#op(WASM.i64ReinterpretF64);
+		}
+		return this.#get(this.#local(register, I64));
+	}
+
+	// The value of a register whose tag says it's a float
+	#pushFloat(register: number): this {
+		const { mask, cached } = this.#known(register);
+		if (!cached) {
+			return this.#get(BASE).#memory(WASM.f64Load, register * SLOT);
+		}
+		if (mask === FLOAT) {
+			return this.#get(this.#local(register, F64));
+		}
+		return this.#get(this.#local(register, I64)).#op(WASM.f64ReinterpretI64);
+	}
+
+	#pushPointer(source: Source): this {
+		const ref = this.#uncached(source);
+		if (ref) {
+			return this.#get(ref.local).#memory(WASM.i32Load, ref.offset);
+		}
+		return this.#pushBits(source).#op(WASM.i32WrapI64);
+	}
+
+	#pushAddress(source: Source): this {
+		return this.#address('register' in source ? this.#slot(source.register) : source);
+	}
+
+	// Leaves whether a value is of one type
+	#isType(source: Source, type: number): this {
+		return this.#pushTag(source).#i32(TAGS.get(type) ?? 0).#op(WASM.i32Eq);
+	}
+
+	// Narrows what's known of a register, where the code goes on only when it holds one of 'mask'
+	#refine(register: number, mask: number): void {
+		const known = this.#known(register);
+		const narrowed = known.mask & mask;
+		if (narrowed === 0 || narrowed === known.mask) {
+			return;
+		}
+		if (known.cached && narrowed === FLOAT) {
+			this.#get(this.#local(register, I64)).#op(WASM.f64ReinterpretI64).#set(this.#local(register, F64));
+		}
+		this.#know(register, narrowed, known.cached, known.constant);
+	}
+
+	#storeTag(register: number, tag: number): void {
+		this.#get(BASE).#i32(tag).#memory(WASM.i32Store8, (register * SLOT) + TAG);
+	}
+
+	/**
+	 * Writes the number 'push' leaves to a register, without saying it's known. 'final' is all the register may hold
+	 * after the instruction, when its other paths write other types.
+	 */
+	#writeNumber(register: number, type: typeof INT | typeof FLOAT, push: () => void, final: number = type): void {
+		const captured = this.#captured.has(register);
+		const [store, wasmType, scratch] = type === INT ? [WASM.i64Store, I64, INT_Z] as const : [WASM.f64Store, F64, FLOAT_Y] as const;
+		let value: number = scratch;
+		if (!captured && (type === INT || final === FLOAT)) {
+			value = this.#local(register, wasmType);
+		}
+		push();
+		this.#set(value).#get(BASE).#get(value)
+			.#memory(store, register * SLOT);
+		if (!captured && final !== type) {
+			if (type === FLOAT) {
+				this.#get(value).#op(WASM.i64ReinterpretF64).#set(this.#local(register, I64));
 			}
-			case OP.LOADI: {
-				this.#store(ra, I64, T_INT, () => body.byte(WASM.i64Const).s64(BigInt(i.sbx)));
-				return pc + 1;
+			this.#i32(TAGS.get(type) ?? 0).#set(this.#local(register, I32));
+		}
+		if (this.#known(register).mask !== type) {
+			this.#storeTag(register, TAGS.get(type) ?? 0);
+		}
+	}
+
+	#setNumber(register: number, type: typeof INT | typeof FLOAT, push: () => void, constant?: bigint): void {
+		this.#writeNumber(register, type, push);
+		this.#know(register, type, true, constant);
+	}
+
+	#setTag(register: number, type: number): void {
+		if (this.#known(register).mask !== type) {
+			this.#storeTag(register, TAGS.get(type) ?? 0);
+		}
+		this.#know(register, type, true);
+	}
+
+	// Writes a value of any type from memory to a register, without saying it's known; its tag may be in a local already
+	#writeAny(register: number, from: Ref, tag?: number): void {
+		const captured = this.#captured.has(register);
+		const [tagLocal, bits] = captured ? [SCRATCH_TAG, INT_Z] : [this.#local(register, I32), this.#local(register, I64)];
+		if (tag === undefined) {
+			this.#pushTag(from).#set(tagLocal);
+		} else if (tag !== tagLocal) {
+			this.#get(tag).#set(tagLocal);
+		}
+		this.#pushBits(from).#set(bits);
+		this.#get(BASE).#get(bits).#memory(WASM.i64Store, register * SLOT);
+		this.#get(BASE).#get(tagLocal).#memory(WASM.i32Store8, (register * SLOT) + TAG);
+	}
+
+	// Loads the locals of a register a helper wrote, on a path that joins one that wrote both
+	#reload(register: number): void {
+		if (!this.#captured.has(register)) {
+			this.#load(register, ANY);
+		}
+	}
+
+	#move(to: number, from: number): void {
+		if (to === from) {
+			return;
+		}
+		this.#cache(from);
+		const { mask, constant } = this.#known(from);
+		const source = { register: from };
+		const captured = this.#captured.has(to);
+		if (mask === FLOAT) {
+			this.#writeNumber(to, FLOAT, () => this.#pushFloat(from));
+			this.#know(to, FLOAT, true);
+			return;
+		}
+		if ((mask & ~TAG_ONLY) !== 0) {
+			const bits = captured ? INT_Z : this.#local(to, I64);
+			this.#pushBits(source).#set(bits).#get(BASE)
+				.#get(bits)
+				.#memory(WASM.i64Store, to * SLOT);
+		}
+		if (!TAGS.has(mask)) {
+			const tag = captured ? SCRATCH_TAG : this.#local(to, I32);
+			this.#pushTag(source).#set(tag).#get(BASE)
+				.#get(tag)
+				.#memory(WASM.i32Store8, (to * SLOT) + TAG);
+		} else if (this.#known(to).mask !== mask) {
+			this.#storeTag(to, TAGS.get(mask) ?? 0);
+		}
+		this.#know(to, mask, true, constant);
+	}
+
+	// ---- states at the start of blocks
+
+	// What a block can expect of a state it's entered with
+	#entering(block: number, state: State): State {
+		return Array.from({ length: this.proto.maxstacksize }, (_, register) => {
+			if (!this.#live.get(block)?.has(register) || this.#captured.has(register)) {
+				return UNKNOWN;
 			}
-			case OP.LOADF: {
-				this.#store(ra, F64, T_FLOAT, () => body.byte(WASM.f64Const).f64(i.sbx));
-				return pc + 1;
+			const known = state[register] ?? UNKNOWN;
+			return { ...known, cached: known.cached || (this.#wanted.get(block)?.has(register) ?? false) };
+		});
+	}
+
+	// Widens a block's state to allow another it's entered with, returning whether that changed it
+	#merge(block: number, entering: State): boolean {
+		const state = this.#states.get(block);
+		if (!state) {
+			this.#states.set(block, entering);
+			return true;
+		}
+		let changed = false;
+		for (const [register, known] of state.entries()) {
+			const other = entering[register] ?? UNKNOWN;
+			const merged = {
+				mask: known.mask | other.mask,
+				cached: known.cached && other.cached,
+				constant: known.constant === other.constant ? known.constant : undefined,
+			};
+			if (merged.mask === known.mask && merged.cached === known.cached && merged.constant === known.constant) {
+				continue;
 			}
-			case OP.LOADK: {
-				this.#loadConstant(ra, i.bx);
-				return pc + 1;
+
+			state[register] = merged;
+			changed = true;
+		}
+		return changed;
+	}
+
+	// Makes a register's locals hold what the block it goes to expects
+	#convert(register: number, from: Known, to: Known): void {
+		if (!to.cached) {
+			return;
+		}
+		if (!from.cached) {
+			this.#load(register, to.mask);
+			return;
+		}
+		if (from.mask === to.mask || TAGS.has(to.mask)) {
+			return;
+		}
+		if (from.mask === FLOAT) {
+			this.#get(this.#local(register, F64)).#op(WASM.i64ReinterpretF64).#set(this.#local(register, I64));
+		}
+		const tag = TAGS.get(from.mask);
+		if (tag !== undefined) {
+			this.#i32(tag).#set(this.#local(register, I32));
+		}
+	}
+
+	#startBody(): void {
+		this.#body = new FunctionBody(3);
+		this.#locals = new Map();
+		for (const type of FIXED_LOCALS) {
+			this.#body.local(type);
+		}
+	}
+
+	// Emits a block's instructions, from its state, and returns how it ends
+	#run(id: number): Exit {
+		const block = this.#blocks[id];
+		const state = this.#states.get(id);
+		if (!block || !state) {
+			throw new Error(`block ${id} wasn't analyzed`);
+		}
+		this.#state = [...state];
+		this.#nodes = new Map(this.#inherited.get(id));
+		for (const pc of block.body) {
+			if (!this.#instruction(pc)) {
+				return { kind: 'none' };
 			}
-			case OP.LOADKX: {
-				this.#loadConstant(ra, (this.#code[pc + 1] ?? 0) >>> 7);
-				return pc + 2;
+			this.#dropNodes(pc);
+		}
+		return this.#exit(block);
+	}
+
+	// Forgets the fields an instruction may have moved, or those of a table that's no longer in its register
+	#dropNodes(pc: number): void {
+		if (!KEEPS_NODES.has(decode(this.#code[pc] ?? 0).op)) {
+			this.#nodes.clear();
+		}
+		const [first, last] = writes(this.#code, pc) ?? [0, -1];
+		for (const name of this.#nodes.keys()) {
+			const register = Number.parseInt(name, 10);
+			if (register >= first && register <= last) {
+				this.#nodes.delete(name);
 			}
-			case OP.LOADFALSE: {
-				this.#setTag(ra, T_FALSE);
-				return pc + 1;
+		}
+	}
+
+	// Finds each block's state by emitting blocks, for nothing, until the states stop changing, and returns the blocks'
+	// successors, without those that compiled code always gives to the interpreter first
+	#analyze(): Map<number, number[]> {
+		const successors = new Map<number, number[]>();
+		const pending = [this.#entry];
+		this.#states.set(this.#entry, []);
+		for (;;) {
+			let id = pending.shift();
+			// a loop compiled code doesn't get to, but the interpreter may
+			id ??= this.#loops.keys().find(header => !this.#states.has(header));
+			if (id === undefined) {
+				return successors;
 			}
-			case OP.LFALSESKIP: {
-				this.#setTag(ra, T_FALSE);
-				this.#goto(pc + 2);
-				this.#ended = true;
-				return pc + 1;
+			if (!this.#states.has(id)) {
+				this.#states.set(id, this.#entering(id, []));
 			}
-			case OP.LOADTRUE: {
-				this.#setTag(ra, T_TRUE);
-				return pc + 1;
+			this.#startBody();
+			const exit = this.#run(id);
+			let edges: Edge[] = [];
+			if (exit.kind === 'jump') {
+				edges = [exit.edge];
+			} else if (exit.kind === 'branch') {
+				edges = [exit.taken, exit.fall];
 			}
-			case OP.LOADNIL: {
-				for (let register = i.a; register <= i.a + i.b; register++) {
-					this.#setTag(this.#reg(register), T_NIL);
+			successors.set(id, edges.map(edge => edge.to));
+			for (const { to, state, action } of edges) {
+				this.#state = state;
+				action?.();
+				if (this.#merge(to, this.#entering(to, this.#state)) && !pending.includes(to)) {
+					pending.push(to);
 				}
-				return pc + 1;
 			}
-			case OP.GETUPVAL: {
-				this.#upvalue(i.b);
-				this.#copy(ra, { local: this.#i32[1] ?? 0, offset: 0 });
-				return pc + 1;
+		}
+	}
+
+	// ---- structure, by Ramsey's "Beyond Relooper" translation of a reducible graph
+
+	#tree(block: number, context: Context[]): void {
+		const shape = this.#shape;
+		const position = (id: number) => shape?.rpo.get(id) ?? 0;
+		const merges = (shape?.children.get(block) ?? []).filter(child => shape?.merges.has(child));
+		merges.sort((left, right) => position(right) - position(left));
+		if (shape?.loopHeaders.has(block)) {
+			this.#op(WASM.loop, VOID);
+			this.#within(block, merges, [...context, { kind: 'loop', block }]);
+			this.#op(WASM.end);
+		} else {
+			this.#within(block, merges, context);
+		}
+	}
+
+	#within(block: number, merges: number[], context: Context[]): void {
+		const [outer, ...rest] = merges;
+		if (outer !== undefined) {
+			this.#op(WASM.block, VOID);
+			this.#within(block, rest, [...context, { kind: 'block', block: outer }]);
+			this.#op(WASM.end);
+			this.#tree(outer, context);
+			return;
+		}
+		this.#resume(block, context);
+		const exit = this.#run(block);
+		if (exit.kind === 'jump') {
+			this.#follow(block, exit.edge, context);
+		} else if (exit.kind === 'branch') {
+			this.#op(WASM.if, VOID);
+			this.#follow(block, exit.taken, [...context, { kind: 'if' }]);
+			this.#op(WASM.else);
+			this.#follow(block, exit.fall, [...context, { kind: 'if' }]);
+			this.#op(WASM.end);
+		}
+	}
+
+	#follow(from: number, edge: Edge, context: Context[]): void {
+		this.#state = edge.state;
+		edge.action?.();
+		for (const [register, known] of (this.#states.get(edge.to) ?? []).entries()) {
+			this.#convert(register, this.#known(register), known);
+		}
+		if (!this.#shape?.merges.has(edge.to) && !this.#shape?.loopHeaders.has(edge.to)) {
+			this.#inherited.set(edge.to, edge.nodes);
+		}
+		this.#go(from, edge.to, context);
+	}
+
+	#go(from: number, to: number, context: Context[]): void {
+		const shape = this.#shape;
+		const backward = (shape?.rpo.get(to) ?? 0) <= (shape?.rpo.get(from) ?? 0);
+		if (!backward && !shape?.merges.has(to)) {
+			this.#tree(to, context);
+			return;
+		}
+		const kind = backward ? 'loop' : 'block';
+		const index = context.findLastIndex(entry => entry.kind === kind && entry.block === to);
+		if (index === -1) {
+			throw new Error(`no enclosing ${kind} for block ${to}`);
+		}
+		this.#br(context.length - 1 - index);
+	}
+
+	// ---- entering from the interpreter, in a loop
+
+	// The headers of the loops directly in the one that starts with a block, or the outermost ones for the entry
+	#innerLoops(block: number): number[] {
+		return block === this.#entry ? this.#outer : this.#loops.get(block)?.inner ?? [];
+	}
+
+	// The pcs a loop, and those in it, start at
+	#starts(header: number): number[] {
+		return [this.#blocks[header]?.start ?? 0, ...this.#innerLoops(header).flatMap(inner => this.#starts(inner))];
+	}
+
+	// While PC is where a loop in this one starts, goes there, by way of the loops around it
+	#resume(block: number, context: Context[]): void {
+		const headers = this.#innerLoops(block);
+		if (headers.length === 0) {
+			return;
+		}
+		this.#get(PC).#op(WASM.if, VOID);
+		for (const header of headers) {
+			for (const [index, pc] of this.#starts(header).entries()) {
+				this.#get(PC).#i32(pc).#op(WASM.i32Eq);
+				if (index > 0) {
+					this.#op(WASM.i32Or);
+				}
 			}
-			case OP.SETUPVAL: {
-				this.#setUpvalue(i);
-				return pc + 1;
+			this.#op(WASM.if, VOID);
+			const start = this.#blocks[header]?.start ?? 0;
+			this.#get(PC).#i32(start).#op(WASM.i32Eq, WASM.if, VOID);
+			this.#expect(header, start);
+			this.#i32(0).#set(PC).#op(WASM.end);
+			this.#go(block, header, [...context, { kind: 'if' }, { kind: 'if' }]);
+			this.#op(WASM.end);
+		}
+		this.#get(PC).#op(WASM.return, WASM.end);
+	}
+
+	// Loads what a loop's header expects from the Lua stack, or leaves the loop to the interpreter when it isn't so
+	#expect(header: number, pc: number): void {
+		for (const [register, known] of (this.#states.get(header) ?? []).entries()) {
+			const slot = this.#slot(register);
+			if (known.mask !== ANY) {
+				this.#i32(tagBits(known.mask)).#pushTag(slot).#op(WASM.i32ShrU)
+					.#i32(1);
+				this.#op(WASM.i32And, WASM.i32Eqz).#bailIf(pc);
 			}
-			case GETTABUP: {
-				this.#upvalue(i.b);
-				this.#getField(pc, ra, { local: this.#i32[1] ?? 0, offset: 0 }, i.c);
-				return pc + 1;
+			if (known.constant !== undefined) {
+				this.#pushBits(slot).#i64(known.constant).#op(WASM.i64Ne)
+					.#bailIf(pc);
 			}
-			case GETTABLE: {
-				this.#getTable(pc, i);
-				return pc + 1;
+			if (known.cached) {
+				this.#load(register, known.mask);
 			}
-			case GETI: {
-				this.#getI(pc, i);
-				return pc + 1;
+		}
+	}
+
+
+	// ---- how blocks end
+
+	#edge(to: number, action?: () => void): Edge {
+		return { to, state: [...this.#state], action, nodes: new Map(this.#nodes) };
+	}
+
+	#exit({ term }: Block): Exit {
+		switch (term.kind) {
+			case 'goto': {
+				return { kind: 'jump', edge: this.#edge(term.to) };
 			}
-			case GETFIELD: {
-				this.#getField(pc, ra, this.#reg(i.b), i.c);
-				return pc + 1;
+			case 'test': {
+				return this.#test(term.pc, term.taken, term.fall);
 			}
-			case SETTABUP: {
-				this.#upvalue(i.a);
-				this.#setField(pc, { local: this.#i32[1] ?? 0, offset: 0 }, i.b, this.#rk(i));
-				return pc + 1;
+			case 'forprep': {
+				return this.#forPrep(term.pc, term.enter, term.skip);
 			}
-			case SETTABLE: {
-				this.#setTable(pc, ra, this.#reg(i.b), this.#rk(i));
-				return pc + 1;
+			case 'forloop': {
+				return this.#forLoop(term.pc, term.again, term.exit);
 			}
-			case SETI: {
-				this.#setI(pc, ra, i.b, this.#rk(i));
-				return pc + 1;
-			}
-			case SETFIELD: {
-				this.#setField(pc, ra, i.b, this.#rk(i));
-				return pc + 1;
-			}
-			case NEWTABLE: {
-				this.#newTable(pc, i);
-				return pc + 2;
-			}
-			case OP.SELF: {
-				this.#copy(this.#reg(i.a + 1), this.#reg(i.b));
-				// from the copy, since ra may be the object's register
-				this.#getField(pc, ra, this.#reg(i.a + 1), i.c);
-				return pc + 1;
-			}
-			case OP.ADDI: {
-				this.#arith(pc, ra, OP.ADD, this.#reg(i.b), { int: BigInt(i.sc), float: i.sc });
-				return pc + 2;
-			}
-			case OP.SHRI:
-			case OP.SHLI: {
-				this.#shiftImmediate(pc, i);
-				return pc + 2;
-			}
-			case OP.UNM: {
-				this.#unm(pc, ra, this.#reg(i.b));
-				return pc + 1;
-			}
-			case OP.BNOT: {
-				const rb = this.#reg(i.b);
-				this.#tag(rb);
-				body.byte(WASM.i32Const).s32(T_INT).byte(WASM.i32Ne);
-				this.#if();
-				this.#bail(pc);
-				this.#end();
-				this.#store(ra, I64, T_INT, () => {
-					this.#int(rb);
-					body.byte(WASM.i64Const).s64(-1n).byte(WASM.i64Xor);
+			case 'tforloop': {
+				const control = decode(this.#code[term.pc] ?? 0).a + 3;
+				this.#cache(control);
+				this.#pushTag({ register: control }).#i32(0x0F).#op(WASM.i32And);
+				const again = this.#edge(term.again, () => {
+					this.#refine(control, ANY & ~NIL);
 				});
-				return pc + 1;
+				return { kind: 'branch', taken: again, fall: this.#edge(term.exit) };
 			}
-			case OP.NOT: {
-				this.#falsy(this.#reg(i.b));
-				body.byte(WASM.if, VOID);
-				this.#setTag(ra, T_TRUE);
-				body.byte(WASM.else);
-				this.#setTag(ra, T_FALSE);
-				body.byte(WASM.end);
-				return pc + 1;
+			default: {
+				this.#return(term.pc);
+				return { kind: 'none' };
 			}
-			case LEN: {
-				this.#len(pc, ra, this.#reg(i.b));
-				return pc + 1;
+		}
+	}
+
+	#test(pc: number, taken: number, fall: number): Exit {
+		const i = decode(this.#code[pc] ?? 0);
+		const branch = (onTaken?: () => void, onFall?: () => void): Exit => {
+			if (!i.k) {
+				this.#op(WASM.i32Eqz);
 			}
-			case CONCAT: {
-				body.get(STATE).get(CI);
-				this.#savedpc(pc);
-				this.#address(ra);
-				body.byte(WASM.i32Const).s32(i.b);
-				this.#call('concat');
-				this.#bailIfZero(pc);
-				this.#reloadBase();
-				return pc + 1;
+			return { kind: 'branch', taken: this.#edge(taken, onTaken), fall: this.#edge(fall, onFall) };
+		};
+		switch (i.op) {
+			case OP.TEST: {
+				this.#truthy(i.a);
+				return branch(() => {
+					this.#refine(i.a, i.k ? ANY & ~FALSY : FALSY);
+				}, () => {
+					this.#refine(i.a, i.k ? FALSY : ANY & ~FALSY);
+				});
 			}
-			case OP.JMP: {
-				this.#goto(pc + 1 + i.sj);
-				this.#ended = true;
-				return pc + 1;
+			case OP.TESTSET: {
+				this.#truthy(i.b);
+				return branch(() => {
+					this.#refine(i.b, i.k ? ANY & ~FALSY : FALSY);
+					this.#move(i.a, i.b);
+				}, () => {
+					this.#refine(i.b, i.k ? FALSY : ANY & ~FALSY);
+				});
 			}
 			case OP.EQ:
 			case OP.LT:
 			case OP.LE: {
 				this.#compare(pc, i);
-				return pc + 1;
+				return branch();
 			}
 			case OP.EQK: {
-				this.#eqK(i);
-				this.#condJump(pc, i.k, branchTarget(this.#code, pc, i) ?? 0);
-				return pc + 1;
+				this.#equalsConstant(i);
+				return branch();
 			}
-			case OP.EQI:
-			case OP.LTI:
-			case OP.LEI:
-			case OP.GTI:
-			case OP.GEI: {
+			default: {
 				this.#compareImmediate(pc, i);
-				return pc + 1;
-			}
-			case OP.TEST: {
-				this.#falsy(ra);
-				body.byte(WASM.i32Eqz);
-				this.#condJump(pc, i.k, branchTarget(this.#code, pc, i) ?? 0);
-				return pc + 1;
-			}
-			case OP.TESTSET: {
-				// if R[B] is falsy, as k says, skip the jump; else R[A] := R[B] and jump
-				const target = branchTarget(this.#code, pc, i) ?? 0;
-				this.#falsy(this.#reg(i.b));
-				if (!i.k) {
-					body.byte(WASM.i32Eqz);
-				}
-				this.#if();
-				this.#goto(pc + 2);
-				this.#end();
-				this.#copy(ra, this.#reg(i.b));
-				this.#goto(target);
-				this.#ended = true;
-				return pc + 1;
-			}
-			case OP.CALL: {
-				this.#callInstruction(pc, i);
-				return pc + 1;
-			}
-			case OP.FORPREP: {
-				body.get(STATE).get(CI);
-				this.#savedpc(pc);
-				this.#address(ra);
-				this.#call('forprep');
-				this.#if();
-				this.#goto(pc + i.bx + 2);
-				this.#end();
-				return pc + 1;
-			}
-			case OP.FORLOOP: {
-				this.#forLoop(pc, i);
-				return pc + 1;
-			}
-			case OP.TFORCALL: {
-				body.get(STATE).get(CI);
-				this.#savedpc(pc);
-				this.#address(ra);
-				body.byte(WASM.i32Const).s32(i.c);
-				this.#call('tforcall');
-				this.#bailIfZero(pc);
-				return pc + 1;
-			}
-			case OP.TFORLOOP: {
-				this.#tag(this.#reg(i.a + 3));
-				body.byte(WASM.i32Const).s32(0x0F).byte(WASM.i32And);
-				this.#if();
-				this.#goto(pc + 1 - i.bx);
-				this.#end();
-				return pc + 1;
-			}
-			case OP.CLOSURE: {
-				body.get(STATE).get(CI);
-				this.#savedpc(pc);
-				this.#address(ra);
-				body.byte(WASM.i32Const).s32(i.bx);
-				this.#call('closure');
-				this.#reloadBase();
-				return pc + 1;
-			}
-			default: {
-				const arith = ARITH[i.op];
-				if (arith) {
-					this.#arith(pc, ra, i.op, this.#reg(i.b), this.#reg(i.c));
-					return pc + 2;
-				}
-				const op = ARITH_K[i.op];
-				const constant = this.proto.constants[i.c];
-				if (op !== undefined && (constant?.type === 'integer' || constant?.type === 'float')) {
-					const value = constant.type === 'integer' ? { int: constant.value, float: Number(constant.value) } : { float: constant.value };
-					this.#arith(pc, ra, op, this.#reg(i.b), value);
-					return pc + 2;
-				}
-				// everything else (calls to Lua functions, returns, varargs, metamethods): the interpreter's
-				this.#bail(pc);
-				this.#ended = true;
-				return pc + 1;
+				return branch();
 			}
 		}
 	}
 
-	#loadConstant(ra: Ref, index: number): void {
-		const constant = this.proto.constants[index];
-		const body = this.#body;
-		switch (constant?.type) {
-			case 'integer': {
-				this.#store(ra, I64, T_INT, () => body.byte(WASM.i64Const).s64(constant.value));
-				break;
-			}
-			case 'float': {
-				this.#store(ra, F64, T_FLOAT, () => body.byte(WASM.f64Const).f64(constant.value));
-				break;
-			}
-			default: {
-				this.#copy(ra, this.#constant(index));
-			}
-		}
-	}
-
-	// The address of upvalue n's value, in this.#i32[1]
-	#upvalue(index: number): void {
-		const body = this.#body;
-		body.get(CL).byte(WASM.i32Load).u32(2)
-			.u32(CL_UPVALS + (index * 4))
-			.set(this.#i32[2] ?? 0);
-		body.get(this.#i32[2] ?? 0).byte(WASM.i32Load).u32(2)
-			.u32(UPVAL_V)
-			.set(this.#i32[1] ?? 0);
-	}
-
-	#setUpvalue(i: Instruction): void {
-		const body = this.#body;
-		const ra = this.#reg(i.a);
-		const uv = this.#i32[2] ?? 0;
-		this.#upvalue(i.b);
-		this.#copy({ local: this.#i32[1] ?? 0, offset: 0 }, ra);
-		// luaC_barrier, when the value is an object and the upvalue black
-		this.#tag(ra);
-		body.byte(WASM.i32Const).s32(COLLECTABLE).byte(WASM.i32And);
-		body.byte(WASM.if, VOID);
-		body.get(uv).byte(WASM.i32Load8U).u32(0)
-			.u32(MARKED)
-			.byte(WASM.i32Const)
-			.s32(BLACK)
-			.byte(WASM.i32And);
-		body.byte(WASM.if, VOID);
-		body.get(STATE).get(uv);
-		this.#address(ra);
-		this.#call('barrier');
-		body.byte(WASM.end, WASM.end);
-	}
-
-	// luaC_barrierback for a value stored in the table in 'table', when the value is an object and the table black
-	#barrierBack(table: number, value: Ref): void {
-		const body = this.#body;
-		this.#tag(value);
-		body.byte(WASM.i32Const).s32(COLLECTABLE).byte(WASM.i32And);
-		body.byte(WASM.if, VOID);
-		body.get(table).byte(WASM.i32Load8U).u32(0)
-			.u32(MARKED)
-			.byte(WASM.i32Const)
-			.s32(BLACK)
-			.byte(WASM.i32And);
-		body.byte(WASM.if, VOID);
-		body.get(STATE).get(table);
-		this.#address(value);
-		this.#call('barrierback');
-		body.byte(WASM.end, WASM.end);
-	}
-
-	#getTable(pc: number, i: Instruction): void {
-		const rb = this.#reg(i.b);
-		const rc = this.#reg(i.c);
-		const body = this.#body;
-		const index = this.#i64[0] ?? 0;
-		this.#tag(rc);
-		body.byte(WASM.i32Const).s32(T_INT).byte(WASM.i32Eq);
-		this.#if();
-		this.#int(rc);
-		body.byte(WASM.i64Const).s64(1n).byte(WASM.i64Sub)
-			.set(index);
-		this.#arrayGet(this.#reg(i.a), rb, index, pc, () => {
-			body.get(STATE);
-			this.#address(this.#reg(i.a));
-			this.#address(rb);
-			this.#address(rc);
-			this.#call('gettable');
-		});
-		this.#else();
-		body.get(STATE);
-		this.#address(this.#reg(i.a));
-		this.#address(rb);
-		this.#address(rc);
-		this.#call('gettable');
-		this.#bailIfZero(pc);
-		this.#end();
-	}
-
-	#getI(pc: number, i: Instruction): void {
-		const body = this.#body;
-		const index = this.#i64[0] ?? 0;
-		const rb = this.#reg(i.b);
-		body.byte(WASM.i64Const).s64(BigInt(i.c - 1)).set(index);
-		this.#arrayGet(this.#reg(i.a), rb, index, pc, () => {
-			body.get(STATE);
-			this.#address(this.#reg(i.a));
-			this.#address(rb);
-			body.byte(WASM.i64Const).s64(BigInt(i.c));
-			this.#call('geti');
-		});
-	}
-
-	// ra := t[index + 1] from the array part when it's there, else the helper 'slow' leaves (or the interpreter)
-	#arrayGet(ra: Ref, table: Ref, index: number, pc: number, slow: () => void): void {
-		const body = this.#body;
-		const pointer = this.#i32[0] ?? 0;
-		const array = this.#i32[3] ?? 0;
-		const tag = this.#i32[2] ?? 0;
-		this.#arrayCheck(table, index);
-		this.#if();
-		body.get(pointer).byte(WASM.i32Load).u32(2)
-			.u32(T_ARRAY)
-			.set(array);
-		body.get(array).get(index).byte(WASM.i32WrapI64)
-			.byte(WASM.i32Add)
-			.byte(WASM.i32Load8U)
-			.u32(0)
-			.u32(4)
-			.set(tag);
-		body.get(tag).byte(WASM.i32Const).s32(0x0F)
-			.byte(WASM.i32And);
-		this.#if();
-		// the value, from array - 8 * (index + 1)
-		body.get(ra.local);
-		this.#valueAddress(array, index);
-		body.byte(WASM.i64Load).u32(3).u32(0);
-		body.byte(WASM.i64Store).u32(3).u32(ra.offset);
-		body.get(ra.local).get(tag).byte(WASM.i32Store8)
-			.u32(0)
-			.u32(ra.offset + TAG);
-		this.#else();
-		slow();
-		this.#bailIfZero(pc);
-		this.#end();
-		this.#else();
-		slow();
-		this.#bailIfZero(pc);
-		this.#end();
-	}
-
-	// The address of the array part's value for the 0-based index: values go down from the array pointer
-	#valueAddress(array: number, index: number): void {
-		this.#body.get(array).get(index).byte(WASM.i32WrapI64)
-			.byte(WASM.i32Const)
-			.s32(3)
-			.byte(WASM.i32Shl)
-			.byte(WASM.i32Sub)
-			.byte(WASM.i32Const)
-			.s32(8)
-			.byte(WASM.i32Sub);
-	}
-
-	// Leaves 1 when 'table' holds a table whose array part has the 0-based i64 'index', with the table in this.#i32[0]
-	#arrayCheck(table: Ref, index: number): void {
-		const body = this.#body;
-		const pointer = this.#i32[0] ?? 0;
-		this.#tag(table);
-		body.byte(WASM.i32Const).s32(T_TABLE).byte(WASM.i32Eq);
-		body.byte(WASM.if, I32);
-		this.#pointer(table);
-		body.set(pointer);
-		body.get(index).get(pointer).byte(WASM.i32Load)
-			.u32(2)
-			.u32(T_ASIZE)
-			.byte(WASM.i64ExtendI32U)
-			.byte(WASM.i64LtU);
-		body.byte(WASM.else).byte(WASM.i32Const).s32(0)
-			.byte(WASM.end);
-	}
-
-	#setTable(pc: number, table: Ref, key: Ref, value: Ref): void {
-		const body = this.#body;
-		const index = this.#i64[0] ?? 0;
-		const slow = () => {
-			body.get(STATE).get(CI);
-			this.#savedpc(pc);
-			this.#address(table);
-			this.#address(key);
-			this.#address(value);
-			this.#call('settable');
-		};
-		this.#tag(key);
-		body.byte(WASM.i32Const).s32(T_INT).byte(WASM.i32Eq);
-		this.#if();
-		this.#int(key);
-		body.byte(WASM.i64Const).s64(1n).byte(WASM.i64Sub)
-			.set(index);
-		this.#arraySet(table, index, value, pc, slow);
-		this.#else();
-		slow();
-		this.#bailIfZero(pc);
-		this.#end();
-	}
-
-	#setI(pc: number, table: Ref, key: number, value: Ref): void {
-		const body = this.#body;
-		const index = this.#i64[0] ?? 0;
-		body.byte(WASM.i64Const).s64(BigInt(key - 1)).set(index);
-		this.#arraySet(table, index, value, pc, () => {
-			body.get(STATE).get(CI);
-			this.#savedpc(pc);
-			this.#address(table);
-			body.byte(WASM.i64Const).s64(BigInt(key));
-			this.#address(value);
-			this.#call('seti');
-		});
-	}
-
-	// t[index + 1] := value in the array part, when the slot is there and has a value or the table no metatable
-	#arraySet(table: Ref, index: number, value: Ref, pc: number, slow: () => void): void {
-		const body = this.#body;
-		const pointer = this.#i32[0] ?? 0;
-		const array = this.#i32[3] ?? 0;
-		const tagAddress = this.#i32[2] ?? 0;
-		this.#arrayCheck(table, index);
-		this.#if();
-		body.get(pointer).byte(WASM.i32Load).u32(2)
-			.u32(T_ARRAY)
-			.set(array);
-		body.get(array).get(index).byte(WASM.i32WrapI64)
-			.byte(WASM.i32Add)
-			.byte(WASM.i32Const)
-			.s32(4)
-			.byte(WASM.i32Add)
-			.set(tagAddress);
-		body.get(tagAddress).byte(WASM.i32Load8U).u32(0)
-			.u32(0)
-			.byte(WASM.i32Const)
-			.s32(0x0F)
-			.byte(WASM.i32And);
-		body.get(pointer).byte(WASM.i32Load).u32(2)
-			.u32(T_METATABLE)
-			.byte(WASM.i32Eqz)
-			.byte(WASM.i32Or);
-		this.#if();
-		body.get(tagAddress);
-		this.#tag(value);
-		body.byte(WASM.i32Store8).u32(0).u32(0);
-		this.#valueAddress(array, index);
-		this.#int(value);
-		body.byte(WASM.i64Store).u32(3).u32(0);
-		this.#barrierBack(pointer, value);
-		this.#else();
-		slow();
-		this.#bailIfZero(pc);
-		this.#end();
-		this.#else();
-		slow();
-		this.#bailIfZero(pc);
-		this.#end();
-	}
-
-	// ra := table[K[key]], a short string, from the hash part when the key has a value there
-	#getField(pc: number, ra: Ref, table: Ref, key: number): void {
-		const body = this.#body;
-		const node = this.#i32[3] ?? 0;
-		const slow = () => {
-			body.get(STATE);
-			this.#address(ra);
-			this.#address(table);
-			this.#pointer(this.#constant(key));
-			this.#call('getfield');
-			this.#bailIfZero(pc);
-		};
-		this.#findField(table, key);
-		this.#if();
-		this.#copy(ra, { local: node, offset: 0 });
-		this.#else();
-		slow();
-		this.#end();
-	}
-
-	#setField(pc: number, table: Ref, key: number, value: Ref): void {
-		const body = this.#body;
-		const node = this.#i32[3] ?? 0;
-		// luaH_psetshortstr's fast case: the key has a value, so neither __newindex nor a new key can apply
-		this.#findField(table, key);
-		this.#if();
-		this.#copy({ local: node, offset: 0 }, value);
-		this.#barrierBack(this.#i32[0] ?? 0, value);
-		this.#else();
-		body.get(STATE).get(CI);
-		this.#savedpc(pc);
-		this.#address(table);
-		this.#address(this.#constant(key));
-		this.#address(value);
-		this.#call('setfield');
-		this.#bailIfZero(pc);
-		this.#end();
-	}
-
-	/**
-	 * Finds the node of the table in 'table' whose key is the short string K[key], as luaH_getshortstr does, and leaves
-	 * 1 when it has a value: the node in this.#i32[3] and the table in this.#i32[0].
-	 */
-	#findField(table: Ref, key: number): void {
-		const body = this.#body;
-		const pointer = this.#i32[0] ?? 0;
-		const string = this.#i32[2] ?? 0;
-		const node = this.#i32[3] ?? 0;
-		this.#tag(table);
-		body.byte(WASM.i32Const).s32(T_TABLE).byte(WASM.i32Eq);
-		body.byte(WASM.if, I32);
-		this.#pointer(table);
-		body.set(pointer);
-		this.#pointer(this.#constant(key));
-		body.set(string);
-		// node + 24 * (hash & (2^lsizenode - 1))
-		body.get(pointer).byte(WASM.i32Load).u32(2)
-			.u32(T_NODE);
-		body.get(string).byte(WASM.i32Load).u32(2)
-			.u32(TS_HASH);
-		body.byte(WASM.i32Const).s32(1).get(pointer)
-			.byte(WASM.i32Load8U)
-			.u32(0)
-			.u32(T_LSIZENODE)
-			.byte(WASM.i32Shl)
-			.byte(WASM.i32Const)
-			.s32(1)
-			.byte(WASM.i32Sub)
-			.byte(WASM.i32And);
-		body.byte(WASM.i32Const).s32(NODE_SIZE).byte(WASM.i32Mul)
-			.byte(WASM.i32Add)
-			.set(node);
-		body.byte(WASM.block, I32, WASM.loop, VOID);
-		// the key's node: 1 when its value isn't empty
-		body.get(node).byte(WASM.i32Load8U).u32(0)
-			.u32(NODE_KEY_TAG)
-			.byte(WASM.i32Const)
-			.s32(T_SHORT)
-			.byte(WASM.i32Eq);
-		body.get(node).byte(WASM.i32Load).u32(2)
-			.u32(NODE_KEY)
-			.get(string)
-			.byte(WASM.i32Eq)
-			.byte(WASM.i32And);
-		body.byte(WASM.if, VOID);
-		body.get(node).byte(WASM.i32Load8U).u32(0)
-			.u32(TAG)
-			.byte(WASM.i32Const)
-			.s32(0x0F)
-			.byte(WASM.i32And)
-			.byte(WASM.br)
-			.u32(2);
-		body.byte(WASM.end);
-		// else the next in the chain, or 0 at its end
-		body.byte(WASM.i32Const).s32(0);
-		body.get(node).byte(WASM.i32Load).u32(2)
-			.u32(NODE_NEXT)
-			.byte(WASM.i32Eqz)
-			.byte(WASM.brIf)
-			.u32(1);
-		body.byte(WASM.drop);
-		body.get(node).get(node).byte(WASM.i32Load)
-			.u32(2)
-			.u32(NODE_NEXT)
-			.byte(WASM.i32Const)
-			.s32(NODE_SIZE)
-			.byte(WASM.i32Mul)
-			.byte(WASM.i32Add)
-			.set(node);
-		body.byte(WASM.br).u32(0);
-		body.byte(WASM.end, WASM.unreachable, WASM.end);
-		body.byte(WASM.else).byte(WASM.i32Const).s32(0)
-			.byte(WASM.end);
-	}
-
-	#newTable(pc: number, i: Instruction): void {
-		const body = this.#body;
-		const word = this.#code[pc] ?? 0;
-		// NEWTABLE A vB vC k: vB is log2(hash size) + 1, vC the array size, with EXTRAARG's Ax * 1024 added when k
-		const vb = (word >>> 16) & 0x3F;
-		const vc = word >>> 22;
-		const hash = vb > 0 ? 2 ** (vb - 1) : 0;
-		const array = vc + (i.k ? ((this.#code[pc + 1] ?? 0) >>> 7) * 1024 : 0);
-		body.get(STATE).get(CI);
-		this.#savedpc(pc + 1);
-		this.#address(this.#reg(i.a));
-		body.byte(WASM.i32Const).s32(hash).byte(WASM.i32Const)
-			.s32(array);
-		this.#call('newtable');
-		this.#reloadBase();
-	}
-
-	#len(pc: number, ra: Ref, rb: Ref): void {
-		const body = this.#body;
-		const tag = this.#i32[2] ?? 0;
-		const table = this.#i32[0] ?? 0;
-		const hint = this.#i32[1] ?? 0;
-		const array = this.#i32[3] ?? 0;
-		const length = this.#i64[0] ?? 0;
-		const slow = () => {
-			body.get(STATE);
-			this.#address(ra);
-			this.#address(rb);
-			this.#call('len');
-			this.#bailIfZero(pc);
-		};
-		this.#tag(rb);
-		body.set(tag);
-		body.get(tag).byte(WASM.i32Const).s32(T_TABLE)
-			.byte(WASM.i32Eq);
-		this.#if();
-		this.#pointer(rb);
-		body.set(table);
-		// Checks Lua 5.5's lenhint at array[0] for a border at hint or hint + 1, covering t[#t + 1] = v without calling luaH_getn
-		body.get(table).byte(WASM.i32Load).u32(2)
-			.u32(T_METATABLE)
-			.byte(WASM.i32Eqz);
-		body.get(table).byte(WASM.i32Load).u32(2)
-			.u32(T_ASIZE)
-			.byte(WASM.i32Const)
-			.s32(2)
-			.byte(WASM.i32LtU)
-			.byte(WASM.i32Eqz)
-			.byte(WASM.i32And);
-		this.#if();
-		body.get(table).byte(WASM.i32Load).u32(2)
-			.u32(T_ARRAY)
-			.set(array);
-		body.get(array).byte(WASM.i32Load).u32(2)
-			.u32(0)
-			.set(hint);
-		// 1 <= hint <= asize - 2 keeps 0-based indices hint - 1, hint and hint + 1 inside the array part
-		body.get(hint).byte(WASM.i32Eqz).byte(WASM.i32Eqz);
-		body.get(hint).get(table).byte(WASM.i32Load)
-			.u32(2)
-			.u32(T_ASIZE)
-			.byte(WASM.i32Const)
-			.s32(1)
-			.byte(WASM.i32Sub)
-			.byte(WASM.i32LtU)
-			.byte(WASM.i32And);
-		this.#if();
-		// t[hint] ~= nil and t[hint + 1] == nil: border is hint
-		body.get(array).get(hint).byte(WASM.i32Add)
-			.byte(WASM.i32Load8U)
-			.u32(0)
-			.u32(4)
-			.byte(WASM.i32Const)
-			.s32(0x0F)
-			.byte(WASM.i32And)
-			.byte(WASM.i32Eqz);
-		body.get(array).get(hint).byte(WASM.i32Add)
-			.byte(WASM.i32Load8U)
-			.u32(0)
-			.u32(3)
-			.byte(WASM.i32Const)
-			.s32(0x0F)
-			.byte(WASM.i32And)
-			.byte(WASM.i32Eqz)
-			.byte(WASM.i32Eqz)
-			.byte(WASM.i32And);
-		this.#if();
-		this.#store(ra, I64, T_INT, () => body.get(hint).byte(WASM.i64ExtendI32U));
-		this.#else();
-		// t[hint + 1] ~= nil and t[hint + 2] == nil: border is hint + 1, update lenhint
-		body.get(array).get(hint).byte(WASM.i32Add)
-			.byte(WASM.i32Load8U)
-			.u32(0)
-			.u32(4)
-			.byte(WASM.i32Const)
-			.s32(0x0F)
-			.byte(WASM.i32And)
-			.byte(WASM.i32Eqz)
-			.byte(WASM.i32Eqz);
-		body.get(array).get(hint).byte(WASM.i32Add)
-			.byte(WASM.i32Load8U)
-			.u32(0)
-			.u32(5)
-			.byte(WASM.i32Const)
-			.s32(0x0F)
-			.byte(WASM.i32And)
-			.byte(WASM.i32Eqz)
-			.byte(WASM.i32And);
-		this.#if();
-		body.get(hint).byte(WASM.i32Const).s32(1)
-			.byte(WASM.i32Add)
-			.set(hint);
-		body.get(array).get(hint).byte(WASM.i32Store)
-			.u32(2)
-			.u32(0);
-		this.#store(ra, I64, T_INT, () => body.get(hint).byte(WASM.i64ExtendI32U));
-		this.#else();
-		slow();
-		this.#end();
-		this.#end();
-		this.#else();
-		slow();
-		this.#end();
-		this.#else();
-		slow();
-		this.#end();
-		this.#else();
-		body.get(tag).byte(WASM.i32Const).s32(T_SHORT)
-			.byte(WASM.i32Eq);
-		this.#if();
-		this.#pointer(rb);
-		body.byte(WASM.i32Load8S).u32(0).u32(TS_SHRLEN)
-			.byte(WASM.i64ExtendI32S)
-			.set(length);
-		this.#store(ra, I64, T_INT, () => body.get(length));
-		this.#else();
-		body.get(tag).byte(WASM.i32Const).s32(T_LONG)
-			.byte(WASM.i32Eq);
-		this.#if();
-		this.#pointer(rb);
-		body.byte(WASM.i32Load).u32(2).u32(TS_LNGLEN)
-			.byte(WASM.i64ExtendI32U)
-			.set(length);
-		this.#store(ra, I64, T_INT, () => body.get(length));
-		this.#else();
-		slow();
-		this.#end();
-		this.#end();
-		this.#end();
-	}
-
-	// Leaves 1 when the value is nil or false
-	#falsy(ref: Ref): void {
-		const body = this.#body;
-		const tag = this.#i32[2] ?? 0;
-		this.#tag(ref);
-		body.set(tag);
-		body.get(tag).byte(WASM.i32Const).s32(0x0F)
-			.byte(WASM.i32And)
-			.byte(WASM.i32Eqz);
-		body.get(tag).byte(WASM.i32Const).s32(T_FALSE)
-			.byte(WASM.i32Eq)
-			.byte(WASM.i32Or);
-	}
-
-	#callInstruction(pc: number, i: Instruction): void {
-		const body = this.#body;
-		body.get(STATE).get(CI);
-		this.#savedpc(pc);
-		this.#address(this.#reg(i.a));
-		body.byte(WASM.i32Const).s32(i.b).byte(WASM.i32Const)
-			.s32(i.c - 1);
-		this.#call('call');
-		// a yield, or a Lua function's call for the interpreter to start, leaves the code
-		const result = this.#i32[2] ?? 0;
-		body.set(result);
-		body.get(result).byte(WASM.i32Const).s32(0)
-			.byte(WASM.i32LtS);
-		body.byte(WASM.if, VOID);
-		body.get(result).byte(WASM.return);
-		body.byte(WASM.end);
-		this.#reloadBase();
-		// a hook the call set (debug.sethook) is the interpreter's to run
-		body.get(CI).byte(WASM.i32Load).u32(2)
-			.u32(CI_TRAP);
-		body.byte(WASM.if, VOID);
-		this.#bail(pc + 1);
-		body.byte(WASM.end);
-	}
-
-	#forLoop(pc: number, i: Instruction): void {
-		const body = this.#body;
-		const ra = this.#reg(i.a);
-		const count = this.#i64[0] ?? 0;
-		const target = pc + 1 - i.bx;
-		this.#tag(this.#reg(i.a + 1));
-		body.byte(WASM.i32Const).s32(T_INT).byte(WASM.i32Eq);
-		this.#if();
-		this.#int(ra);
-		body.set(count);
-		body.get(count).byte(WASM.i64Eqz).byte(WASM.i32Eqz);
-		this.#if();
-		body.get(ra.local).get(count).byte(WASM.i64Const)
-			.s64(1n)
-			.byte(WASM.i64Sub)
-			.byte(WASM.i64Store)
-			.u32(3)
-			.u32(ra.offset);
-		const index = this.#reg(i.a + 2);
-		body.get(index.local);
-		this.#int(index);
-		this.#int(this.#reg(i.a + 1));
-		body.byte(WASM.i64Add).byte(WASM.i64Store).u32(3)
-			.u32(index.offset);
-		this.#goto(target);
-		this.#end();
-		this.#else();
-		body.get(STATE);
-		this.#address(ra);
-		this.#call('floatforloop');
-		this.#if();
-		this.#goto(target);
-		this.#end();
-		this.#end();
-	}
-
-	// Leaves the i32 1 when both refs hold numbers, converting them to f64 in this.#f64
-	#bothFloats(left: Ref, right: Ref | number): void {
-		const body = this.#body;
-		const [fa = 0, fb = 0] = this.#f64;
-		const ok = this.#i32[1] ?? 0;
-		body.byte(WASM.i32Const).s32(1).set(ok);
-		for (const [ref, local] of [[left, fa], [right, fb]] as const) {
-			if (typeof ref === 'number') {
-				body.byte(WASM.f64Const).f64(ref).set(local);
-				continue;
-			}
-			const tag = this.#i32[2] ?? 0;
-			this.#tag(ref);
-			body.set(tag);
-			body.get(tag).byte(WASM.i32Const).s32(T_FLOAT)
-				.byte(WASM.i32Eq);
-			body.byte(WASM.if, VOID);
-			this.#float(ref);
-			body.set(local);
-			body.byte(WASM.else);
-			body.get(tag).byte(WASM.i32Const).s32(T_INT)
-				.byte(WASM.i32Eq);
-			body.byte(WASM.if, VOID);
-			this.#int(ref);
-			body.byte(WASM.f64ConvertI64S).set(local);
-			body.byte(WASM.else);
-			body.byte(WASM.i32Const).s32(0).set(ok);
-			body.byte(WASM.end, WASM.end);
-		}
-		body.get(ok);
-	}
-
-	// An arithmetic instruction, whose MMBIN follows: the interpreter runs it again (and then the MMBIN) for anything
-	// but numbers. 'right' is a register or a constant.
-	#arith(pc: number, ra: Ref, op: number, left: Ref, right: Ref | { int?: bigint; float: number; }): void {
-		const body = this.#body;
-		const arith = ARITH[op] ?? {};
-		const [xa = 0, xb = 0] = this.#i64;
-		const [fa = 0, fb = 0] = this.#f64;
-		const constant = 'float' in right ? right : undefined;
-		const rightRef = 'local' in right ? right : undefined;
-		body.byte(WASM.block, VOID);
-		if (arith.int && (rightRef || constant?.int !== undefined)) {
-			// both integers
-			this.#tag(left);
-			body.byte(WASM.i32Const).s32(T_INT).byte(WASM.i32Eq);
-			if (rightRef) {
-				this.#tag(rightRef);
-				body.byte(WASM.i32Const).s32(T_INT).byte(WASM.i32Eq)
-					.byte(WASM.i32And);
-			}
-			body.byte(WASM.if, VOID);
-			this.#int(left);
-			body.set(xa);
-			if (rightRef) {
-				this.#int(rightRef);
-			} else {
-				body.byte(WASM.i64Const).s64(constant?.int ?? 0n);
-			}
-			body.set(xb);
-			this.#intOp(pc, arith.int, xa, xb);
-			this.#store(ra, I64, T_INT, () => body.get(xa));
-			body.byte(WASM.br).u32(1).byte(WASM.end);
-		}
-		if (arith.float) {
-			this.#bothFloats(left, rightRef ?? constant?.float ?? 0);
-			body.byte(WASM.if, VOID);
-			this.#floatOp(arith.float, fa, fb);
-			this.#store(ra, F64, T_FLOAT, () => body.get(fa));
-			body.byte(WASM.br).u32(1).byte(WASM.end);
-		}
-		this.#bail(pc);
-		body.byte(WASM.end);
-	}
-
-	// xa := xa op xb, for integers, giving the instruction to the interpreter to raise division by zero
-	#intOp(pc: number, op: IntOp, xa: number, xb: number): void {
-		const body = this.#body;
-		const simple = INT_WASM[op];
-		if (simple !== undefined) {
-			body.get(xa).get(xb).byte(simple)
-				.set(xa);
-			return;
-		}
-		switch (op) {
-			case 'mod':
-			case 'idiv': {
-				body.get(xb).byte(WASM.i64Eqz);
-				body.byte(WASM.if, VOID);
-				this.#bail(pc);
-				body.byte(WASM.end);
-				// m % -1 is 0 and m // -1 is -m, which wasm would trap on for the smallest integer
-				body.get(xb).byte(WASM.i64Const).s64(-1n)
-					.byte(WASM.i64Eq);
-				body.byte(WASM.if, VOID);
-				if (op === 'mod') {
-					body.byte(WASM.i64Const).s64(0n).set(xa);
-				} else {
-					body.byte(WASM.i64Const).s64(0n).get(xa)
-						.byte(WASM.i64Sub)
-						.set(xa);
-				}
-				body.byte(WASM.else);
-				if (op === 'mod') {
-					// r = m % n; if (r != 0 && (r ^ n) < 0) r += n
-					const remainder = this.#i64[2] ?? 0;
-					body.get(xa).get(xb).byte(WASM.i64RemS)
-						.set(remainder);
-					body.get(remainder).byte(WASM.i64Eqz).byte(WASM.i32Eqz);
-					body.get(remainder).get(xb).byte(WASM.i64Xor)
-						.byte(WASM.i64Const)
-						.s64(0n)
-						.byte(WASM.i64LtS)
-						.byte(WASM.i32And);
-					body.byte(WASM.if, VOID);
-					body.get(remainder).get(xb).byte(WASM.i64Add)
-						.set(remainder);
-					body.byte(WASM.end);
-					body.get(remainder).set(xa);
-				} else {
-					// q = m / n; if ((m ^ n) < 0 && m % n != 0) q -= 1
-					const quotient = this.#i64[2] ?? 0;
-					body.get(xa).get(xb).byte(WASM.i64DivS)
-						.set(quotient);
-					body.get(xa).get(xb).byte(WASM.i64Xor)
-						.byte(WASM.i64Const)
-						.s64(0n)
-						.byte(WASM.i64LtS);
-					body.get(xa).get(xb).byte(WASM.i64RemS)
-						.byte(WASM.i64Eqz)
-						.byte(WASM.i32Eqz)
-						.byte(WASM.i32And);
-					body.byte(WASM.if, VOID);
-					body.get(quotient).byte(WASM.i64Const).s64(1n)
-						.byte(WASM.i64Sub)
-						.set(quotient);
-					body.byte(WASM.end);
-					body.get(quotient).set(xa);
-				}
-				body.byte(WASM.end);
-				break;
-			}
-			case 'shl': {
-				this.#shiftLeft(xa, xb);
-				break;
-			}
-			case 'shr': {
-				body.byte(WASM.i64Const).s64(0n).get(xb)
-					.byte(WASM.i64Sub)
-					.set(xb);
-				this.#shiftLeft(xa, xb);
-				break;
-			}
-			default: {
-				throw new Error(`no integer ${op}`);
-			}
-		}
-	}
-
-	// xa := luaV_shiftl(xa, xb): left for positive xb, logical right for negative, 0 past 63
-	#shiftLeft(xa: number, xb: number): void {
-		const body = this.#body;
-		body.get(xb).byte(WASM.i64Const).s64(0n)
-			.byte(WASM.i64LtS);
-		body.byte(WASM.if, VOID);
-		body.get(xb).byte(WASM.i64Const).s64(-64n)
-			.byte(WASM.i64LeS);
-		body.byte(WASM.if, VOID);
-		body.byte(WASM.i64Const).s64(0n).set(xa);
-		body.byte(WASM.else);
-		body.get(xa).byte(WASM.i64Const).s64(0n)
-			.get(xb)
-			.byte(WASM.i64Sub)
-			.byte(WASM.i64ShrU)
-			.set(xa);
-		body.byte(WASM.end);
-		body.byte(WASM.else);
-		body.get(xb).byte(WASM.i64Const).s64(64n)
-			.byte(WASM.i64GeS);
-		body.byte(WASM.if, VOID);
-		body.byte(WASM.i64Const).s64(0n).set(xa);
-		body.byte(WASM.else);
-		body.get(xa).get(xb).byte(WASM.i64Shl)
-			.set(xa);
-		body.byte(WASM.end);
-		body.byte(WASM.end);
-	}
-
-	// fa := fa op fb
-	#floatOp(op: FloatOp, fa: number, fb: number): void {
-		const body = this.#body;
-		const simple = FLOAT_WASM[op];
-		if (simple !== undefined) {
-			body.get(fa).get(fb).byte(simple)
-				.set(fa);
-			return;
-		}
-		switch (op) {
-			case 'idiv': {
-				body.get(fa).get(fb).byte(WASM.f64Div)
-					.byte(WASM.f64Floor)
-					.set(fa);
-				break;
-			}
-			case 'mod': {
-				body.get(fa).get(fb).byte(WASM.call)
-					.u32(this.module.imported('fmod'))
-					.set(fa);
-				break;
-			}
-			case 'pow': {
-				body.get(fa).get(fb).byte(WASM.call)
-					.u32(this.module.imported('pow'))
-					.set(fa);
-				break;
-			}
-			default: {
-				throw new Error(`no float ${op}`);
-			}
-		}
-	}
-
-	#shiftImmediate(pc: number, i: Instruction): void {
-		const body = this.#body;
-		const [xa = 0, xb = 0] = this.#i64;
-		const rb = this.#reg(i.b);
-		this.#tag(rb);
-		body.byte(WASM.i32Const).s32(T_INT).byte(WASM.i32Ne);
-		body.byte(WASM.if, VOID);
-		this.#bail(pc);
-		body.byte(WASM.end);
-		if (i.op === OP.SHRI) {
-			// R[B] >> sC is luaV_shiftl(R[B], -sC)
-			this.#int(rb);
-			body.set(xa).byte(WASM.i64Const).s64(BigInt(-i.sc))
-				.set(xb);
+	// Leaves whether a register is neither nil nor false
+	#truthy(register: number): void {
+		this.#cache(register);
+		const { mask } = this.#known(register);
+		if ((mask & FALSY) === 0) {
+			this.#i32(1);
+		} else if ((mask & ~FALSY) === 0) {
+			this.#i32(0);
 		} else {
-			// sC << R[B] is luaV_shiftl(sC, R[B])
-			body.byte(WASM.i64Const).s64(BigInt(i.sc)).set(xa);
-			this.#int(rb);
-			body.set(xb);
+			// nil is tag 0 and false tag 1
+			this.#i32(1).#pushTag({ register }).#op(WASM.i32LtU);
 		}
-		this.#shiftLeft(xa, xb);
-		this.#store(this.#reg(i.a), I64, T_INT, () => body.get(xa));
-	}
-
-	#unm(pc: number, ra: Ref, rb: Ref): void {
-		const body = this.#body;
-		const tag = this.#i32[2] ?? 0;
-		const value = this.#i64[0] ?? 0;
-		const float = this.#f64[0] ?? 0;
-		this.#tag(rb);
-		body.set(tag);
-		body.get(tag).byte(WASM.i32Const).s32(T_INT)
-			.byte(WASM.i32Eq);
-		this.#if();
-		body.byte(WASM.i64Const).s64(0n);
-		this.#int(rb);
-		body.byte(WASM.i64Sub).set(value);
-		this.#store(ra, I64, T_INT, () => body.get(value));
-		this.#else();
-		body.get(tag).byte(WASM.i32Const).s32(T_FLOAT)
-			.byte(WASM.i32Eq);
-		this.#if();
-		this.#float(rb);
-		body.byte(WASM.f64Neg).set(float);
-		this.#store(ra, F64, T_FLOAT, () => body.get(float));
-		this.#else();
-		this.#bail(pc);
-		this.#end();
-		this.#end();
 	}
 
 	// EQ, LT and LE between registers: numbers inline, the rest by the helpers, metamethods by the interpreter
 	#compare(pc: number, i: Instruction): void {
-		const body = this.#body;
-		const left = this.#reg(i.a);
-		const right = this.#reg(i.b);
-		const cond = this.#i32[1] ?? 0;
-		const [ta = 0, tb = 0] = [this.#i32[2] ?? 0, this.#i32[3] ?? 0];
-		const [intOp, floatOp] = i.op === OP.EQ ? [WASM.i64Eq, WASM.f64Eq] : (i.op === OP.LT ? [WASM.i64LtS, WASM.f64Lt] : [WASM.i64LeS, WASM.f64Le]);
-		this.#tag(left);
-		body.set(ta);
-		this.#tag(right);
-		body.set(tb);
-		body.get(ta).byte(WASM.i32Const).s32(T_INT)
-			.byte(WASM.i32Eq)
-			.get(tb)
-			.byte(WASM.i32Const)
-			.s32(T_INT)
-			.byte(WASM.i32Eq)
-			.byte(WASM.i32And);
-		this.#if();
-		this.#int(left);
-		this.#int(right);
-		body.byte(intOp).set(cond);
-		this.#else();
-		body.get(ta).byte(WASM.i32Const).s32(T_FLOAT)
-			.byte(WASM.i32Eq)
-			.get(tb)
-			.byte(WASM.i32Const)
-			.s32(T_FLOAT)
-			.byte(WASM.i32Eq)
-			.byte(WASM.i32And);
-		this.#if();
-		this.#float(left);
-		this.#float(right);
-		body.byte(floatOp).set(cond);
-		this.#else();
-		body.get(STATE);
-		this.#address(left);
-		this.#address(right);
+		const [left, right] = [{ register: i.a }, { register: i.b }];
+		const [intOp, floatOp] = COMPARES[i.op] ?? [0, 0];
+		this.#cache(i.a);
+		this.#cache(i.b);
+		const [leftMask, rightMask] = [this.#mask(left), this.#mask(right)];
+		const ints = () => {
+			this.#pushBits(left).#pushBits(right).#op(intOp);
+		};
+		const floats = () => {
+			this.#pushFloat(i.a).#pushFloat(i.b).#op(floatOp);
+		};
+		if (leftMask === rightMask && (leftMask === INT || leftMask === FLOAT)) {
+			(leftMask === INT ? ints : floats)();
+			return;
+		}
+		let open = 0;
+		for (const [type, emit] of [[INT, ints], [FLOAT, floats]] as const) {
+			if ((leftMask & rightMask & type) === 0) {
+				continue;
+			}
+
+			this.#isType(left, type).#isType(right, type).#op(WASM.i32And, WASM.if, I32);
+			emit();
+			this.#op(WASM.else);
+			open++;
+		}
+		if (i.op === OP.EQ && (leftMask & rightMask & OBJECT) !== 0) {
+			// an object equals itself, whatever its metatable, and a short string nothing else
+			this.#pushTag(left).#pushTag(right).#op(WASM.i32Eq);
+			this.#pushTag(left).#i32(COLLECTABLE).#op(WASM.i32And, WASM.i32Eqz, WASM.i32Eqz, WASM.i32And);
+			this.#pushPointer(left).#pushPointer(right).#op(WASM.i32Eq, WASM.i32And);
+			this.#op(WASM.if, I32).#i32(1).#op(WASM.else);
+			open++;
+			if ((leftMask & rightMask & SHORT) !== 0) {
+				this.#isType(left, SHORT).#isType(right, SHORT).#op(WASM.i32And, WASM.if, I32);
+				this.#i32(0).#op(WASM.else);
+				open++;
+			}
+		}
+		this.#get(STATE).#pushAddress(left).#pushAddress(right);
 		if (i.op === OP.EQ) {
 			this.#call('eq');
 		} else {
-			body.byte(WASM.i32Const).s32(i.op === OP.LE ? 1 : 0);
-			this.#call('lt');
+			this.#i32(i.op === OP.LE ? 1 : 0).#call('lt');
 		}
-		body.set(cond);
-		body.get(cond).byte(WASM.i32Const).s32(2)
-			.byte(WASM.i32Eq);
-		body.byte(WASM.if, VOID);
-		this.#bail(pc);
-		body.byte(WASM.end);
-		this.#end();
-		this.#end();
-		body.get(cond);
-		this.#condJump(pc, i.k, branchTarget(this.#code, pc, i) ?? 0);
+		this.#set(AUX).#get(AUX).#i32(2)
+			.#op(WASM.i32Eq)
+			.#bailIf(pc)
+			.#get(AUX);
+		for (; open > 0; open--) {
+			this.#op(WASM.end);
+		}
 	}
 
-	// Leaves R[A] == K[B] (raw equality, as constants have no metamethods)
-	#eqK(i: Instruction): void {
-		const body = this.#body;
-		const ra = this.#reg(i.a);
+	// Leaves R[A] == K[B], raw, as constants have no metamethods
+	#equalsConstant(i: Instruction): void {
 		const constant = this.proto.constants[i.b];
-		const tag = this.#i32[2] ?? 0;
+		const left = { register: i.a };
+		this.#cache(i.a);
+		const mask = this.#mask(left);
+		// luaV_equalobj's answer when the register is of a type that could be equal, though it isn't the constant's own
+		const helper = (type: number) => {
+			if ((mask & type) === 0) {
+				this.#i32(0);
+				return;
+			}
+			this.#isType(left, type).#op(WASM.if, I32);
+			this.#get(STATE).#pushAddress(left).#address(this.#constant(i.b))
+				.#call('eq');
+			this.#op(WASM.else).#i32(0).#op(WASM.end);
+		};
+		const number = (type: typeof INT | typeof FLOAT, compare: () => void) => {
+			if (mask === type) {
+				compare();
+				return;
+			}
+			this.#isType(left, type).#op(WASM.if, I32);
+			compare();
+			this.#op(WASM.else);
+			helper(type === INT ? FLOAT : INT);
+			this.#op(WASM.end);
+		};
 		switch (constant?.type) {
 			case 'nil': {
-				this.#tag(ra);
-				body.byte(WASM.i32Const).s32(T_NIL).byte(WASM.i32Eq);
-				return;
+				this.#isType(left, NIL);
+				break;
 			}
 			case 'boolean': {
-				this.#tag(ra);
-				body.byte(WASM.i32Const).s32(constant.value ? T_TRUE : T_FALSE).byte(WASM.i32Eq);
-				return;
+				this.#isType(left, constant.value ? TRUE : FALSE);
+				break;
 			}
 			case 'integer': {
-				// an integer equals a float that's the same whole number; the helper decides for a float register
-				this.#tag(ra);
-				body.set(tag);
-				body.get(tag).byte(WASM.i32Const).s32(T_INT)
-					.byte(WASM.i32Eq);
-				body.byte(WASM.if, I32);
-				this.#int(ra);
-				body.byte(WASM.i64Const).s64(constant.value).byte(WASM.i64Eq);
-				body.byte(WASM.else);
-				this.#eqHelper(ra, this.#constant(i.b), tag, T_FLOAT);
-				body.byte(WASM.end);
-				return;
+				number(INT, () => this.#pushBits(left).#i64(constant.value).#op(WASM.i64Eq));
+				break;
 			}
 			case 'float': {
-				this.#tag(ra);
-				body.set(tag);
-				body.get(tag).byte(WASM.i32Const).s32(T_FLOAT)
-					.byte(WASM.i32Eq);
-				body.byte(WASM.if, I32);
-				this.#float(ra);
-				body.byte(WASM.f64Const).f64(constant.value).byte(WASM.f64Eq);
-				body.byte(WASM.else);
-				this.#eqHelper(ra, this.#constant(i.b), tag, T_INT);
-				body.byte(WASM.end);
-				return;
+				number(FLOAT, () => this.#pushFloat(i.a).#f64(constant.value).#op(WASM.f64Eq));
+				break;
 			}
 			default: {
-				// strings: short ones are equal when they're the same object, long ones the helper compares
-				const constant = this.#constant(i.b);
-				this.#tag(ra);
-				body.set(tag);
-				body.get(tag).byte(WASM.i32Const).s32(T_SHORT)
-					.byte(WASM.i32Eq);
-				body.byte(WASM.if, I32);
-				this.#pointer(ra);
-				this.#pointer(constant);
-				body.byte(WASM.i32Eq);
-				body.byte(WASM.else);
-				this.#eqHelper(ra, constant, tag, T_LONG);
-				body.byte(WASM.end);
+				if (constant?.long) {
+					helper(LONG);
+				} else {
+					// short strings are equal when they're the same object
+					this.#isType(left, SHORT).#pushPointer(left).#pushPointer(this.#constant(i.b));
+					this.#op(WASM.i32Eq, WASM.i32And);
+				}
 			}
 		}
-	}
-
-	// Leaves the helper's raw equality of ra and k when ra's tag is 'when', else 0
-	#eqHelper(ra: Ref, constant: Ref, tag: number, when: number): void {
-		const body = this.#body;
-		body.get(tag).byte(WASM.i32Const).s32(when)
-			.byte(WASM.i32Eq);
-		body.byte(WASM.if, I32);
-		body.get(STATE);
-		this.#address(ra);
-		this.#address(constant);
-		this.#call('eq');
-		body.byte(WASM.else).byte(WASM.i32Const).s32(0)
-			.byte(WASM.end);
 	}
 
 	#compareImmediate(pc: number, i: Instruction): void {
-		const body = this.#body;
-		const ra = this.#reg(i.a);
-		const tag = this.#i32[2] ?? 0;
-		const ops: Record<number, [number, number]> = {
-			[OP.EQI]: [WASM.i64Eq, WASM.f64Eq],
-			[OP.LTI]: [WASM.i64LtS, WASM.f64Lt],
-			[OP.LEI]: [WASM.i64LeS, WASM.f64Le],
-			[OP.GTI]: [WASM.i64GtS, WASM.f64Gt],
-			[OP.GEI]: [WASM.i64GeS, WASM.f64Ge],
-		};
-		const [intOp = 0, floatOp = 0] = ops[i.op] ?? [];
-		this.#tag(ra);
-		body.set(tag);
-		body.get(tag).byte(WASM.i32Const).s32(T_INT)
-			.byte(WASM.i32Eq);
-		body.byte(WASM.if, I32);
-		this.#int(ra);
-		body.byte(WASM.i64Const).s64(BigInt(i.sb)).byte(intOp);
-		body.byte(WASM.else);
-		body.get(tag).byte(WASM.i32Const).s32(T_FLOAT)
-			.byte(WASM.i32Eq);
-		body.byte(WASM.if, I32);
-		this.#float(ra);
-		body.byte(WASM.f64Const).f64(i.sb).byte(floatOp);
-		body.byte(WASM.else);
+		const [intOp, floatOp] = COMPARES[i.op] ?? [0, 0];
+		const left = { register: i.a };
+		this.#cache(i.a);
+		const mask = this.#mask(left);
+		if (mask === INT) {
+			this.#pushBits(left).#i64(BigInt(i.sb)).#op(intOp);
+			return;
+		}
+		if (mask === FLOAT) {
+			this.#pushFloat(i.a).#f64(i.sb).#op(floatOp);
+			return;
+		}
+		this.#isType(left, INT).#op(WASM.if, I32);
+		this.#pushBits(left).#i64(BigInt(i.sb)).#op(intOp);
+		this.#op(WASM.else).#isType(left, FLOAT).#op(WASM.if, I32);
+		this.#pushFloat(i.a).#f64(i.sb).#op(floatOp);
+		this.#op(WASM.else);
 		if (i.op === OP.EQI) {
 			// other types can't equal a number
-			body.byte(WASM.i32Const).s32(0);
+			this.#i32(0);
 		} else {
 			// order metamethods are the interpreter's
 			this.#bail(pc);
 		}
-		body.byte(WASM.end, WASM.end);
-		this.#condJump(pc, i.k, branchTarget(this.#code, pc, i) ?? 0);
+		this.#op(WASM.end, WASM.end);
 	}
 
-	compile(): FunctionBody {
-		const body = this.#body;
-		const count = this.#leaders.length;
-		// base, the closure, its constants and its code
-		body.get(CI).byte(WASM.i32Load).u32(2)
-			.u32(0)
-			.byte(WASM.i32Const)
-			.s32(SLOT)
-			.byte(WASM.i32Add)
-			.set(BASE);
-		body.get(CI).byte(WASM.i32Load).u32(2)
-			.u32(0)
-			.byte(WASM.i32Load)
-			.u32(2)
-			.u32(0);
-		this.#cl();
-		body.byte(WASM.loop, VOID);
-		for (let index = count - 1; index >= 0; index--) {
-			body.byte(WASM.block, VOID);
+	#return(pc: number): void {
+		const i = decode(this.#code[pc] ?? 0);
+		if (i.op === OP.TAILCALL) {
+			this.#helper(pc + 1).#address(this.#slot(i.a)).#i32(i.b)
+				.#i32(i.c)
+				.#i32(i.k ? 1 : 0);
+			this.#call('tailcall').#op(WASM.return);
+			return;
 		}
-		body.byte(WASM.block, VOID);
-		body.get(PC).byte(WASM.brTable).u32(this.#code.length);
-		for (let pc = 0; pc < this.#code.length; pc++) {
-			const index = this.#blockAt.get(pc);
-			body.u32(index === undefined ? 0 : index + 1);
+		// a return hook is the interpreter's to run
+		this.#get(STATE).#memory(WASM.i32Load, L_HOOKMASK).#bailIf(pc);
+		// as OP_RETURN's operands: one more than the number of values, how to find the frame of a vararg function, and
+		// whether there are variables to close
+		let [count, varargs, close] = [i.b, i.c, i.k];
+		if (i.op !== OP.RETURN) {
+			[count, varargs, close] = [i.op === OP.RETURN0 ? 1 : 2, 0, false];
 		}
-		body.u32(0);
-		body.byte(WASM.end).get(PC).byte(WASM.return);
-		for (let index = 0; index < count; index++) {
-			body.byte(WASM.end);
-			this.#block = index;
-			this.#depth = 0;
-			this.#ended = false;
-			const start = this.#leaders[index] ?? 0;
-			const stop = this.#leaders[index + 1] ?? this.#code.length;
-			let pc = start;
-			while (pc < stop && !this.#ended) {
-				pc = this.#instruction(pc);
+		if (varargs === 0 && !close && (count === 1 || count === 2)) {
+			// luaD_poscall, for a caller that wants as many results as there are
+			const value = { register: i.a };
+			if (count === 2) {
+				this.#cache(i.a);
 			}
-			if (!this.#ended && stop >= this.#code.length) {
-				this.#bail(pc);
+			this.#get(CI).#memory(WASM.i32Load, CI_STATUS).#i32(0xFF)
+				.#op(WASM.i32And);
+			this.#i32(count).#op(WASM.i32Eq, WASM.if, VOID);
+			this.#get(BASE).#i32(SLOT).#op(WASM.i32Sub)
+				.#set(POINTER);
+			if (count === 2) {
+				this.#get(POINTER).#pushBits(value).#memory(WASM.i64Store, 0);
+				this.#get(POINTER).#pushTag(value).#memory(WASM.i32Store8, TAG);
+			}
+			this.#get(STATE).#get(count === 2 ? BASE : POINTER).#memory(WASM.i32Store, L_TOP);
+			this.#get(STATE).#get(CI).#memory(WASM.i32Load, CI_PREVIOUS)
+				.#memory(WASM.i32Store, L_CI);
+			this.#i32(RETURNED).#op(WASM.return, WASM.end);
+		}
+		this.#helper(pc + 1).#address(this.#slot(i.a)).#i32(count)
+			.#i32(varargs)
+			.#i32(close ? 1 : 0);
+		this.#call('return').#i32(RETURNED).#op(WASM.return);
+	}
+
+	// ---- numeric for loops
+
+	#forPrep(pc: number, enter: number, skip: number): Exit {
+		const { a } = decode(this.#code[pc] ?? 0);
+		const [init, limit, step] = [{ register: a }, { register: a + 1 }, { register: a + 2 }];
+		const by = this.#known(a + 2).constant;
+		const integers = this.#mask(init) === INT && this.#mask(step) === INT;
+		if (integers && this.#mask(limit) === INT && by !== undefined && by !== 0n) {
+			this.#cache(a);
+			this.#cache(a + 1);
+			this.#pushBits(init).#pushBits(limit).#op(by > 0n ? WASM.i64GtS : WASM.i64LtS, WASM.i32Eqz);
+			const entered = this.#edge(enter, () => {
+				// R[A] := the iterations left, R[A+1] := the step, R[A+2] := the control variable
+				const [low, high] = by > 0n ? [init, limit] : [limit, init];
+				this.#pushBits(high).#pushBits(low).#op(WASM.i64Sub);
+				if (by !== 1n && by !== -1n) {
+					// unsigned, as the smallest integer has no negation
+					this.#i64(BigInt.asIntN(64, by > 0n ? by : -by)).#op(WASM.i64DivU);
+				}
+				this.#set(INT_Y).#pushBits(init).#set(INT_X);
+				this.#setNumber(a, INT, () => this.#get(INT_Y));
+				this.#setNumber(a + 1, INT, () => this.#i64(by), by);
+				this.#setNumber(a + 2, INT, () => this.#get(INT_X));
+			});
+			this.#forgetFrom(a);
+			return { kind: 'branch', taken: entered, fall: this.#edge(skip) };
+		}
+		// the loop is over integers when its initial value and step are, whatever its limit is
+		let mask = NUMBER;
+		if (integers) {
+			mask = INT;
+		} else if ((this.#mask(init) & INT) === 0 || (this.#mask(step) & INT) === 0) {
+			mask = FLOAT;
+		}
+		this.#helper(pc + 1).#address(this.#slot(a)).#call('forprep')
+			.#op(WASM.i32Eqz);
+		this.#forgetFrom(a);
+		const entered = this.#edge(enter, () => {
+			this.#know(a, mask, false);
+			this.#know(a + 1, mask, false, integers ? by : undefined);
+			this.#know(a + 2, mask, false);
+		});
+		return { kind: 'branch', taken: entered, fall: this.#edge(skip) };
+	}
+
+	#forLoop(pc: number, again: number, exit: number): Exit {
+		const { a } = decode(this.#code[pc] ?? 0);
+		const [left, step, control] = [{ register: a }, { register: a + 1 }, { register: a + 2 }];
+		let next: Edge;
+		if (this.#mask(step) === INT) {
+			this.#cache(a);
+			this.#pushBits(left).#op(WASM.i64Eqz, WASM.i32Eqz);
+			next = this.#edge(again, () => {
+				this.#setNumber(a, INT, () => this.#pushBits(left).#i64(1n).#op(WASM.i64Sub));
+				this.#cache(a + 2);
+				this.#setNumber(a + 2, INT, () => this.#pushBits(control).#pushInteger(step).#op(WASM.i64Add));
+			});
+		} else {
+			// over floats, or over what the helper finds out
+			this.#get(STATE).#address(this.#slot(a)).#call('forloop');
+			next = this.#edge(again, () => {
+				this.#know(a, this.#mask(left), false);
+				this.#know(a + 2, this.#mask(control), false);
+			});
+		}
+		this.#forgetFrom(a);
+		return { kind: 'branch', taken: next, fall: this.#edge(exit) };
+	}
+
+	// ---- instructions
+
+	// Emits the instruction at pc, returning false when compiled code can't go on from it
+	#instruction(pc: number): boolean {
+		const word = this.#code[pc] ?? 0;
+		const i = decode(word);
+		const next = pc + 1;
+		const ra = this.#slot(i.a);
+		// NEWTABLE and SETLIST have fields of their own, vB and vC, and more of vC in the EXTRAARG after them when k
+		const vb = (word >>> 16) & 0x3F;
+		const vc = (word >>> 22) + (i.k ? ((this.#code[next] ?? 0) >>> 7) * 1024 : 0);
+		switch (i.op) {
+			case OP.MOVE: {
+				this.#move(i.a, i.b);
+				return true;
+			}
+			case OP.LOADI: {
+				this.#setNumber(i.a, INT, () => this.#i64(BigInt(i.sbx)), BigInt(i.sbx));
+				return true;
+			}
+			case OP.LOADF: {
+				this.#setNumber(i.a, FLOAT, () => this.#f64(i.sbx));
+				return true;
+			}
+			case OP.LOADK: {
+				this.#loadConstant(i.a, i.bx);
+				return true;
+			}
+			case OP.LOADKX: {
+				this.#loadConstant(i.a, (this.#code[next] ?? 0) >>> 7);
+				return true;
+			}
+			case OP.LOADFALSE:
+			case OP.LFALSESKIP: {
+				this.#setTag(i.a, FALSE);
+				return true;
+			}
+			case OP.LOADTRUE: {
+				this.#setTag(i.a, TRUE);
+				return true;
+			}
+			case OP.LOADNIL: {
+				for (let register = i.a; register <= i.a + i.b; register++) {
+					this.#setTag(register, NIL);
+				}
+				return true;
+			}
+			case OP.GETUPVAL: {
+				this.#writeAny(i.a, this.#upvalue(i.b));
+				this.#know(i.a, ANY, true);
+				return true;
+			}
+			case OP.SETUPVAL: {
+				const value = { register: i.a };
+				this.#cache(i.a);
+				const { local } = this.#upvalue(i.b);
+				this.#get(local).#pushBits(value).#memory(WASM.i64Store, 0);
+				this.#get(local).#pushTag(value).#memory(WASM.i32Store8, TAG);
+				this.#barrier('barrier', AUX, value);
+				return true;
+			}
+			case OP.GETTABUP: {
+				this.#getField(pc, i.a, this.#upvalueTable(i.b), i.c);
+				return true;
+			}
+			case OP.GETTABLE: {
+				this.#getTable(pc, i);
+				return true;
+			}
+			case OP.GETI: {
+				this.#cache(i.b);
+				this.#i64(BigInt(i.c - 1)).#set(INT_X);
+				this.#getIndex(pc, i.a, { register: i.b }, () => this.#i64(BigInt(i.c)).#call('geti'));
+				return true;
+			}
+			case OP.GETFIELD: {
+				this.#cache(i.b);
+				this.#getField(pc, i.a, { register: i.b }, i.c);
+				return true;
+			}
+			case OP.SETTABUP: {
+				const value = this.#value(i);
+				this.#setField(pc, this.#upvalueTable(i.a), i.b, value);
+				return true;
+			}
+			case OP.SETTABLE: {
+				this.#setTable(pc, i);
+				return true;
+			}
+			case OP.SETI: {
+				const value = this.#value(i);
+				this.#cache(i.a);
+				this.#i64(BigInt(i.b - 1)).#set(INT_X);
+				this.#setIndex(pc, { register: i.a }, value, () => this.#i64(BigInt(i.b)).#pushAddress(value).#call('seti'));
+				return true;
+			}
+			case OP.SETFIELD: {
+				const value = this.#value(i);
+				this.#cache(i.a);
+				this.#setField(pc, { register: i.a }, i.b, value);
+				return true;
+			}
+			case OP.NEWTABLE: {
+				this.#helper(pc + 2).#address(ra).#i32(vb > 0 ? 2 ** (vb - 1) : 0)
+					.#i32(this.#endsWithCall(pc + 2, i.a) ? vc + 1 : vc)
+					.#call('newtable');
+				// before the state below, as the collector clears the registers past this one
+				this.#forgetFrom(i.a);
+				if (this.#captured.has(i.a)) {
+					this.#op(WASM.drop);
+				} else {
+					this.#op(WASM.i64ExtendI32U).#set(this.#local(i.a, I64));
+				}
+				this.#reloadBase();
+				this.#forgetCaptured();
+				this.#know(i.a, TABLE, true);
+				return true;
+			}
+			case OP.SELF: {
+				this.#move(i.a + 1, i.b);
+				// the original register, so that errors name the variable
+				this.#helper(next).#address(ra).#address(this.#slot(i.b))
+					.#pushPointer(this.#constant(i.c));
+				this.#call('getfield').#afterCode(next);
+				this.#forgetCaptured();
+				this.#know(i.a, ANY, false);
+				return true;
+			}
+			case OP.ADDI: {
+				return this.#arith(pc, i.a, OP.ADD, { register: i.b }, { int: BigInt(i.sc), float: i.sc });
+			}
+			case OP.SHRI: {
+				// luaV_shiftr(x, n) is luaV_shiftl(x, -n)
+				return this.#arith(pc, i.a, OP.SHL, { register: i.b }, { int: BigInt(-i.sc), float: -i.sc });
+			}
+			case OP.SHLI: {
+				// the immediate is what's shifted
+				return this.#arith(pc, i.a, OP.SHL, { int: BigInt(i.sc), float: i.sc }, { register: i.b });
+			}
+			case OP.UNM: {
+				return this.#arith(pc, i.a, OP.UNM, { int: 0n, float: 0 }, { register: i.b });
+			}
+			case OP.BNOT: {
+				return this.#arith(pc, i.a, OP.BXOR, { register: i.b }, { int: -1n, float: -1 });
+			}
+			case OP.NOT: {
+				this.#truthy(i.b);
+				this.#set(AUX).#i32(TAGS.get(FALSE) ?? 0).#i32(TAGS.get(TRUE) ?? 0)
+					.#get(AUX)
+					.#op(WASM.select);
+				const tag = this.#captured.has(i.a) ? SCRATCH_TAG : this.#local(i.a, I32);
+				this.#set(tag).#get(BASE).#get(tag)
+					.#memory(WASM.i32Store8, ra.offset + TAG);
+				this.#know(i.a, FALSE | TRUE, true);
+				return true;
+			}
+			case OP.LEN: {
+				this.#length(pc, i);
+				return true;
+			}
+			case OP.CONCAT: {
+				this.#helper(next).#address(ra).#i32(i.b)
+					.#call('concat')
+					.#op(WASM.i32Eqz)
+					.#bailIf(pc);
+				this.#reloadBase();
+				this.#forgetCaptured();
+				this.#forgetFrom(i.a);
+				this.#know(i.a, SHORT | LONG, false);
+				return true;
+			}
+			case OP.CLOSE: {
+				this.#helper(next).#address(ra).#call('close')
+					.#afterCode(next);
+				this.#forgetCaptured();
+				return true;
+			}
+			case OP.TBC: {
+				this.#helper(next).#address(ra).#call('tbc');
+				return true;
+			}
+			case OP.CALL: {
+				if (i.b === 0) {
+					this.#helper(next).#address(ra).#i32(i.b)
+						.#i32(i.c - 1)
+						.#call('call');
+					this.#afterCall(next, i.a);
+				} else {
+					this.#callFunction(next, i.a, i.b, i.c - 1);
+				}
+				return true;
+			}
+			case OP.TFORPREP: {
+				this.#helper(next).#address(ra).#call('tforprep');
+				this.#forgetFrom(i.a);
+				return true;
+			}
+			case OP.TFORCALL: {
+				this.#helper(next).#address(ra).#i32(i.c)
+					.#call('tforcall');
+				this.#afterCall(next, i.a + 3);
+				return true;
+			}
+			case OP.SETLIST: {
+				this.#helper(next).#address(ra).#i32(vb)
+					.#i32(vc)
+					.#call('setlist');
+				return true;
+			}
+			case OP.CLOSURE: {
+				this.#helper(next).#address(ra).#i32(i.bx)
+					.#call('closure')
+					.#reloadBase();
+				this.#forgetCaptured();
+				this.#forgetFrom(i.a);
+				this.#know(i.a, OTHER, false);
+				return true;
+			}
+			case OP.VARARG: {
+				this.#helper(next).#address(ra).#i32(i.c - 1)
+					.#i32(i.k ? i.b : -1)
+					.#call('vararg')
+					.#reloadBase();
+				this.#forgetFrom(i.a);
+				return true;
+			}
+			case OP.VARARGPREP: {
+				this.#helper(next).#call('varargprep').#reloadBase();
+				this.#forgetFrom(0);
+				return true;
+			}
+			default: {
+				return this.#registerArith(pc, i);
 			}
 		}
-		body.byte(WASM.end, WASM.unreachable);
-		return body;
+	}
+
+	#registerArith(pc: number, i: Instruction): boolean {
+		const left = { register: i.b };
+		if (ARITH[i.op]) {
+			return this.#arith(pc, i.a, i.op, left, { register: i.c });
+		}
+		const op = ARITH_K[i.op];
+		const constant = this.proto.constants[i.c];
+		if (op !== undefined && constant?.type === 'integer') {
+			return this.#arith(pc, i.a, op, left, { int: constant.value, float: Number(constant.value) });
+		}
+		if (op !== undefined && constant?.type === 'float') {
+			return this.#arith(pc, i.a, op, left, { float: constant.value });
+		}
+		// what's left is rare: the interpreter's
+		this.#bail(pc);
+		return false;
+	}
+
+	// Calls a compiled Lua function from here when nothing is in the way, as V8 can then inline small ones, and leaves
+	// anything else to the helper, which does the same as this in C
+	#callFunction(next: number, to: number, count: number, results: number): void {
+		const ra = this.#slot(to);
+		const frame = this.#namedLocal('call:frame', I32);
+		const depth = this.#namedLocal('call:depth', I32);
+		this.#uses.code = true;
+		this.#op(WASM.block, VOID, WASM.block, VOID, WASM.block, VOID);
+		this.#get(ra.local).#memory(WASM.i32Load8U, ra.offset + TAG).#i32(TAG_LUA_FUNCTION)
+			.#op(WASM.i32Ne)
+			.#brIf(0);
+		this.#get(ra.local).#memory(WASM.i32Load, ra.offset).#memory(WASM.i32Load, CL_P)
+			.#set(POINTER);
+		this.#get(POINTER).#memory(WASM.i32Load, P_DIRECT).#set(AUX)
+			.#get(AUX)
+			.#op(WASM.i32Eqz)
+			.#brIf(0);
+		this.#get(CI).#memory(WASM.i32Load, CI_NEXT).#set(frame)
+			.#get(frame)
+			.#op(WASM.i32Eqz)
+			.#brIf(0);
+		this.#get(STATE).#memory(WASM.i32Load, L_HOOKMASK).#brIf(0);
+		this.#i32(MAX_DEPTH - 1).#get(STATE).#memory(WASM.i32Load, L_DEPTH)
+			.#set(depth)
+			.#get(depth)
+			.#op(WASM.i32LtS)
+			.#brIf(0);
+		// missing arguments are the helper's to set
+		this.#i32(count - 1).#get(POINTER).#memory(WASM.i32Load8U, P_NUMPARAMS)
+			.#op(WASM.i32LtS)
+			.#brIf(0);
+
+		// room for the function's registers
+		this.#address({ local: ra.local, offset: ra.offset + (count * SLOT) }).#set(NEXT);
+		this.#get(POINTER).#memory(WASM.i32Load8U, P_MAXSTACKSIZE).#i32(4)
+			.#op(WASM.i32Shl)
+			.#set(NODE);
+		this.#get(NODE).#get(STATE).#memory(WASM.i32Load, L_STACK_LAST)
+			.#get(NEXT)
+			.#op(WASM.i32Sub, WASM.i32LtS, WASM.i32Eqz)
+			.#brIf(0);
+
+		this.#get(STATE).#get(NEXT).#memory(WASM.i32Store, L_TOP);
+		this.#get(CI).#get(CODE).#i32(next * 4)
+			.#op(WASM.i32Add)
+			.#memory(WASM.i32Store, CI_SAVEDPC);
+		this.#get(frame).#address(ra).#memory(WASM.i32Store, 0);
+		this.#get(frame).#address({ local: ra.local, offset: ra.offset + SLOT }).#get(NODE)
+			.#op(WASM.i32Add)
+			.#memory(WASM.i32Store, CI_TOP);
+		this.#get(frame).#i32(results + 1).#memory(WASM.i32Store, CI_STATUS);
+		this.#get(frame).#get(POINTER).#memory(WASM.i32Load, P_CODE)
+			.#memory(WASM.i32Store, CI_SAVEDPC);
+		this.#get(frame).#i32(0).#memory(WASM.i32Store, CI_TRAP);
+		this.#get(STATE).#get(frame).#memory(WASM.i32Store, L_CI);
+		this.#get(STATE).#get(depth).#i32(1)
+			.#op(WASM.i32Add)
+			.#memory(WASM.i32Store, L_DEPTH);
+		this.#get(STATE).#get(frame).#i32(0)
+			.#get(AUX);
+		this.#body.byte(WASM.callIndirect).u32(this.module.typeIndex(COMPILED_TYPE)).u32(0);
+		this.#set(AUX).#get(AUX).#i32(RETURNED)
+			.#op(WASM.i32Ne, WASM.if, VOID);
+		this.#get(STATE).#get(frame).#get(AUX)
+			.#call('finish')
+			.#set(AUX)
+			.#br(2)
+			.#op(WASM.end);
+		this.#get(STATE).#get(depth).#memory(WASM.i32Store, L_DEPTH)
+			.#br(2)
+			.#op(WASM.end);
+
+		this.#helper(next).#address(ra).#i32(count)
+			.#i32(results)
+			.#call('call')
+			.#set(AUX)
+			.#op(WASM.end);
+		this.#get(AUX).#i32(0).#op(WASM.i32LtS, WASM.if, VOID)
+			.#get(AUX)
+			.#op(WASM.return, WASM.end, WASM.end);
+		this.#afterCode(next);
+		this.#forgetCaptured();
+		this.#forgetFrom(to);
+	}
+
+	// After a call: a yield, or a Lua function for the interpreter to start, leaves compiled code
+	#afterCall(next: number, results: number): void {
+		this.#set(AUX).#get(AUX).#i32(0)
+			.#op(WASM.i32LtS, WASM.if, VOID)
+			.#get(AUX)
+			.#op(WASM.return, WASM.end);
+		this.#afterCode(next);
+		this.#forgetCaptured();
+		this.#forgetFrom(results);
+	}
+
+	#loadConstant(register: number, index: number): void {
+		const constant = this.proto.constants[index];
+		if (constant?.type === 'integer') {
+			this.#setNumber(register, INT, () => this.#i64(constant.value), constant.value);
+		} else if (constant?.type === 'float') {
+			this.#setNumber(register, FLOAT, () => this.#f64(constant.value));
+		} else {
+			const bits = this.#captured.has(register) ? INT_Z : this.#local(register, I64);
+			this.#pushBits(this.#constant(index)).#set(bits);
+			this.#get(BASE).#get(bits).#memory(WASM.i64Store, register * SLOT);
+			this.#setTag(register, constant?.type === 'string' && constant.long ? LONG : SHORT);
+		}
+	}
+
+	// Where upvalue n's value is, by its address in POINTER, with the upvalue itself in AUX
+	#upvalue(index: number): Ref {
+		this.#uses.closure = true;
+		this.#get(CL).#memory(WASM.i32Load, CL_UPVALS + (index * 4)).#set(AUX);
+		this.#get(AUX).#memory(WASM.i32Load, UPVAL_V).#set(POINTER);
+		return { local: POINTER, offset: 0 };
+	}
+
+	// The same in AUX, which finding a field leaves alone
+	#upvalueTable(index: number): Ref {
+		const { local } = this.#upvalue(index);
+		this.#get(local).#set(AUX);
+		return { local: AUX, offset: 0 };
+	}
+
+	// luaC_barrier or luaC_barrierback, for a value stored in the object in 'object': when the value is an object too, and
+	// the other is black
+	#barrier(name: 'barrier' | 'barrierback', object: number, value: Source): void {
+		const mask = this.#mask(value);
+		if ((mask & OBJECT) === 0) {
+			return;
+		}
+		// light userdata and C functions are of OTHER types, but not objects
+		const sure = (mask & ~(SHORT | LONG | TABLE)) === 0;
+		if (!sure) {
+			this.#pushTag(value).#i32(COLLECTABLE).#op(WASM.i32And, WASM.if, VOID);
+		}
+		this.#get(object).#memory(WASM.i32Load8U, MARKED).#i32(BLACK)
+			.#op(WASM.i32And, WASM.if, VOID);
+		this.#get(STATE).#get(object).#pushAddress(value)
+			.#call(name)
+			.#op(WASM.end);
+		if (!sure) {
+			this.#op(WASM.end);
+		}
+	}
+
+	// R[C], or K[C] when the instruction's k flag is set
+	#value(i: Instruction): Source {
+		if (i.k) {
+			return this.#constant(i.c);
+		}
+		this.#cache(i.c);
+		return { register: i.c };
+	}
+
+	// ---- tables
+
+	// X := a key less 1, or for one that isn't an integer, an index past any array
+	#indexFrom(key: { register: number; }): void {
+		this.#pushBits(key).#i64(1n).#op(WASM.i64Sub);
+		if (this.#mask(key) !== INT) {
+			this.#i64(-1n).#isType(key, INT).#op(WASM.select);
+		}
+		this.#set(INT_X);
+	}
+
+	#getTable(pc: number, i: Instruction): void {
+		const [table, key] = [{ register: i.b }, { register: i.c }];
+		this.#cache(i.b);
+		this.#cache(i.c);
+		if ((this.#mask(key) & INT) === 0) {
+			this.#helper(pc + 1).#address(this.#slot(i.a)).#pushAddress(table)
+				.#pushAddress(key)
+				.#call('gettable')
+				.#afterCode(pc + 1);
+			this.#forgetCaptured();
+			this.#know(i.a, ANY, false);
+			return;
+		}
+		this.#indexFrom(key);
+		this.#getIndex(pc, i.a, table, () => this.#pushAddress(key).#call('gettable'));
+	}
+
+	// Leaves the block this is in, for the slow case after it, unless 'table' holds a table whose array part has the
+	// 0-based index in X, with the table then in POINTER and its array in ARRAY
+	#checkArray(table: Source): void {
+		if (this.#mask(table) !== TABLE) {
+			this.#pushTag(table).#i32(TAGS.get(TABLE) ?? 0).#op(WASM.i32Ne)
+				.#brIf(0);
+		}
+		this.#pushPointer(table).#set(POINTER);
+		this.#get(INT_X).#get(POINTER).#memory(WASM.i32Load, T_ASIZE)
+			.#op(WASM.i64ExtendI32U, WASM.i64LtU, WASM.i32Eqz)
+			.#brIf(0);
+		this.#get(POINTER).#memory(WASM.i32Load, T_ARRAY).#set(ARRAY);
+	}
+
+	// The address of the array part's value for the index in X: values go down from the array pointer
+	#valueAddress(): this {
+		return this.#get(ARRAY).#get(INT_X).#op(WASM.i32WrapI64)
+			.#i32(3)
+			.#op(WASM.i32Shl, WASM.i32Sub)
+			.#i32(8)
+			.#op(WASM.i32Sub);
+	}
+
+	// The address 4 bytes before the array part's tag for the index in X: tags go up from after a length hint
+	#tagAddress(): this {
+		return this.#get(ARRAY).#get(INT_X).#op(WASM.i32WrapI64, WASM.i32Add);
+	}
+
+	// R[to] := table[X + 1], from the array part when it's there, or by the helper 'slow' calls with its last arguments
+	#getIndex(pc: number, to: number, table: Source, slow: () => void): void {
+		this.#op(WASM.block, VOID, WASM.block, VOID);
+		this.#checkArray(table);
+		this.#tagAddress().#memory(WASM.i32Load8U, 4).#set(SCRATCH_TAG);
+		this.#get(SCRATCH_TAG).#i32(0x0F).#op(WASM.i32And, WASM.i32Eqz)
+			.#brIf(0);
+		this.#valueAddress().#set(AUX);
+		this.#writeAny(to, { local: AUX, offset: 0 }, SCRATCH_TAG);
+		this.#br(1).#op(WASM.end);
+		this.#helper(pc + 1).#address(this.#slot(to)).#pushAddress(table);
+		slow();
+		this.#afterCode(pc + 1).#reload(to);
+		this.#op(WASM.end);
+		this.#forgetCaptured();
+		this.#know(to, ANY, true);
+	}
+
+	#setTable(pc: number, i: Instruction): void {
+		const [table, key] = [{ register: i.a }, { register: i.b }];
+		const value = this.#value(i);
+		this.#cache(i.a);
+		this.#cache(i.b);
+		const slow = () => this.#pushAddress(key).#pushAddress(value).#call('settable');
+		if ((this.#mask(key) & INT) === 0) {
+			this.#helper(pc + 1).#pushAddress(table);
+			slow().#afterCode(pc + 1);
+			this.#forgetCaptured();
+			return;
+		}
+		this.#indexFrom(key);
+		this.#setIndex(pc, table, value, slow);
+	}
+
+	// Whether the constructor that made the table in a register, going on from pc, ends with a call or ..., as in {f()}. One
+	// value from it is the most likely, so the array gets room for it, and wl_b_setlist sees to any other number.
+	#endsWithCall(pc: number, register: number): boolean {
+		for (let at = pc; at < this.#code.length; at++) {
+			const word = this.#code[at] ?? 0;
+			const i = decode(word);
+			if (i.op === OP.SETLIST && i.a === register) {
+				return ((word >>> 16) & 0x3F) === 0;
+			}
+			const [first, last] = writes(this.#code, at) ?? [0, -1];
+			if (register >= first && register <= last) {
+				return false;
+			}
+		}
+		return false;
+	}
+
+	#storeValue(value: Source, address: () => void): void {
+		if ((this.#mask(value) & ~TAG_ONLY) !== 0) {
+			address();
+			this.#pushBits(value).#memory(WASM.i64Store, 0);
+		}
+	}
+
+	// table[X + 1] := value in the array part, when the slot has a value or the table no metatable, or by a helper
+	#setIndex(pc: number, table: Source, value: Source, slow: () => void): void {
+		this.#op(WASM.block, VOID, WASM.block, VOID);
+		this.#checkArray(table);
+		this.#tagAddress().#set(AUX);
+		this.#get(AUX).#memory(WASM.i32Load8U, 4).#i32(0x0F)
+			.#op(WASM.i32And);
+		this.#get(POINTER).#memory(WASM.i32Load, T_METATABLE).#op(WASM.i32Eqz, WASM.i32Or, WASM.i32Eqz)
+			.#brIf(0);
+		this.#get(AUX).#pushTag(value).#memory(WASM.i32Store8, 4);
+		this.#storeValue(value, () => this.#valueAddress());
+		this.#barrier('barrierback', POINTER, value);
+		this.#br(1).#op(WASM.end);
+		this.#helper(pc + 1).#pushAddress(table);
+		slow();
+		this.#afterCode(pc + 1).#op(WASM.end);
+		this.#forgetCaptured();
+	}
+
+	// R[to] := table[K[key]], a short string, from the hash part when the key has a value there
+	#getField(pc: number, to: number, table: Source, key: number): void {
+		this.#op(WASM.block, VOID, WASM.block, VOID);
+		this.#fieldNode(table, key);
+		this.#checkNode();
+		this.#writeAny(to, { local: NODE, offset: 0 }, SCRATCH_TAG);
+		this.#br(1).#op(WASM.end);
+		this.#helper(pc + 1).#address(this.#slot(to)).#pushAddress(table)
+			.#pushPointer(this.#constant(key))
+			.#call('getfield');
+		this.#afterCode(pc + 1).#reload(to);
+		this.#op(WASM.end);
+		this.#forgetCaptured();
+		this.#know(to, ANY, true);
+	}
+
+	#setField(pc: number, table: Source, key: number, value: Source): void {
+		this.#op(WASM.block, VOID, WASM.block, VOID);
+		// luaH_psetshortstr's fast case: the key has a node, and a value or no metatable that could have __newindex
+		if (this.#fieldNode(table, key)) {
+			this.#pushPointer(table).#set(POINTER);
+		}
+		this.#get(NODE).#memory(WASM.i32Load8U, TAG).#i32(0x0F)
+			.#op(WASM.i32And, WASM.i32Eqz, WASM.if, VOID);
+		this.#get(POINTER).#memory(WASM.i32Load, T_METATABLE).#brIf(1);
+		// as invalidateTMcache does
+		this.#get(POINTER).#get(POINTER).#memory(WASM.i32Load8U, T_FLAGS)
+			.#i32(~METHOD_FLAGS)
+			.#op(WASM.i32And)
+			.#memory(WASM.i32Store8, T_FLAGS)
+			.#op(WASM.end);
+		this.#storeValue(value, () => this.#get(NODE));
+		this.#get(NODE).#pushTag(value).#memory(WASM.i32Store8, TAG);
+		this.#barrier('barrierback', POINTER, value);
+		this.#br(1).#op(WASM.end);
+		this.#helper(pc + 1).#pushAddress(table).#address(this.#constant(key))
+			.#pushAddress(value)
+			.#call('setfield');
+		this.#afterCode(pc + 1).#op(WASM.end);
+		this.#forgetCaptured();
+	}
+
+	// Does what #findField does, but for a field found before in the block uses its node, leaving POINTER as it is and
+	// returning true
+	#fieldNode(table: Source, key: number): boolean {
+		if (!('register' in table) || this.#captured.has(table.register)) {
+			this.#findField(table, key);
+			return false;
+		}
+		const name = `${table.register}:${key}`;
+		const local = this.#namedLocal(`node:${name}`, I32);
+		const found = this.#nodes.has(name);
+		if (found) {
+			this.#get(local).#set(NODE).#get(NODE)
+				.#op(WASM.i32Eqz)
+				.#brIf(0);
+		} else {
+			this.#nodes.set(name, local);
+			this.#findField(table, key);
+			this.#get(NODE).#set(local);
+		}
+		return found;
+	}
+
+	// Leaves the block this is in when NODE has no value, else has its tag in SCRATCH_TAG
+	#checkNode(): void {
+		this.#get(NODE).#memory(WASM.i32Load8U, TAG).#set(SCRATCH_TAG);
+		this.#get(SCRATCH_TAG).#i32(0x0F).#op(WASM.i32And, WASM.i32Eqz)
+			.#brIf(0);
+	}
+
+	/**
+	 * Finds the node of the table in 'table' whose key is the short string K[key], as luaH_getshortstr does, leaving it in
+	 * NODE and the table in POINTER, or without one leaves the block this is in.
+	 */
+	#findField(table: Source, key: number): void {
+		if (this.#mask(table) !== TABLE) {
+			this.#pushTag(table).#i32(TAGS.get(TABLE) ?? 0).#op(WASM.i32Ne)
+				.#brIf(0);
+		}
+		this.#pushPointer(table).#set(POINTER);
+		const string = SCRATCH_TAG;
+		this.#pushPointer(this.#constant(key)).#set(string);
+		// node + (hash & ~(-1 << lsizenode)) * the size of a node
+		this.#get(POINTER).#memory(WASM.i32Load, T_NODE).#get(string)
+			.#memory(WASM.i32Load, TS_HASH);
+		this.#i32(-1).#get(POINTER).#memory(WASM.i32Load8U, T_LSIZENODE)
+			.#op(WASM.i32Shl)
+			.#i32(-1)
+			.#op(WASM.i32Xor, WASM.i32And);
+		this.#i32(NODE_SIZE).#op(WASM.i32Mul, WASM.i32Add).#set(NODE);
+		this.#op(WASM.block, VOID, WASM.loop, VOID);
+		this.#get(NODE).#memory(WASM.i32Load, NODE_KEY).#get(string)
+			.#op(WASM.i32Eq);
+		this.#get(NODE).#memory(WASM.i32Load8U, NODE_KEY_TAG).#i32(TAGS.get(SHORT) ?? 0)
+			.#op(WASM.i32Eq, WASM.i32And)
+			.#brIf(1);
+		this.#get(NODE).#memory(WASM.i32Load, NODE_NEXT).#set(NEXT);
+		this.#get(NEXT).#op(WASM.i32Eqz).#brIf(2);
+		this.#get(NODE).#get(NEXT).#i32(NODE_SIZE)
+			.#op(WASM.i32Mul, WASM.i32Add)
+			.#set(NODE);
+		this.#br(0).#op(WASM.end, WASM.end);
+	}
+
+	#length(pc: number, i: Instruction): void {
+		const source = { register: i.b };
+		this.#cache(i.b);
+		const mask = this.#mask(source);
+		// each case leaves the outer block, or its own for the next
+		this.#op(WASM.block, VOID);
+		if ((mask & TABLE) !== 0) {
+			this.#op(WASM.block, VOID);
+			if (mask !== TABLE) {
+				this.#pushTag(source).#i32(TAGS.get(TABLE) ?? 0).#op(WASM.i32Ne)
+					.#brIf(0);
+			}
+			this.#pushPointer(source).#set(POINTER);
+			this.#get(POINTER).#memory(WASM.i32Load, T_METATABLE).#brIf(0);
+			// Lua 5.5's length hint, at array[0]: a border there or just after it, as after t[#t + 1] = v. From 1 to 2 less
+			// than the array's size, the tags after it are in the array
+			this.#get(POINTER).#memory(WASM.i32Load, T_ASIZE).#i32(2)
+				.#op(WASM.i32LtU)
+				.#brIf(0);
+			this.#get(POINTER).#memory(WASM.i32Load, T_ARRAY).#set(ARRAY);
+			this.#get(ARRAY).#memory(WASM.i32Load, 0).#set(AUX);
+			this.#get(AUX).#i32(1).#op(WASM.i32Sub)
+				.#get(POINTER)
+				.#memory(WASM.i32Load, T_ASIZE)
+				.#i32(2);
+			this.#op(WASM.i32Sub, WASM.i32LtU, WASM.i32Eqz).#brIf(0);
+			const present = (offset: number) => this.#get(ARRAY).#get(AUX).#op(WASM.i32Add)
+				.#memory(WASM.i32Load8U, offset)
+				.#i32(0x0F)
+				.#op(WASM.i32And);
+			present(3).#op(WASM.i32Eqz).#brIf(0);
+			present(4).#op(WASM.if, VOID);
+			present(5).#brIf(1);
+			this.#get(AUX).#i32(1).#op(WASM.i32Add)
+				.#set(AUX);
+			this.#get(ARRAY).#get(AUX).#memory(WASM.i32Store, 0)
+				.#op(WASM.end);
+			this.#writeNumber(i.a, INT, () => this.#get(AUX).#op(WASM.i64ExtendI32U));
+			this.#br(1).#op(WASM.end);
+		}
+		for (const [type, load, offset, extend] of [[SHORT, WASM.i32Load8S, TS_SHRLEN, WASM.i64ExtendI32S], [LONG, WASM.i32Load, TS_LNGLEN, WASM.i64ExtendI32U]] as const) {
+			if ((mask & type) === 0) {
+				continue;
+			}
+
+			this.#isType(source, type).#op(WASM.if, VOID);
+			this.#writeNumber(i.a, INT, () => this.#pushPointer(source).#memory(load, offset).#op(extend));
+			this.#br(1).#op(WASM.end);
+		}
+		this.#helper(pc + 1).#address(this.#slot(i.a)).#pushAddress(source)
+			.#call('len')
+			.#afterCode(pc + 1);
+		// __len may give anything, but it's rare enough to leave what follows to the interpreter
+		this.#get(BASE).#memory(WASM.i32Load8U, (i.a * SLOT) + TAG).#i32(TAGS.get(INT) ?? 0)
+			.#op(WASM.i32Ne)
+			.#bailIf(pc + 1);
+		if (!this.#captured.has(i.a)) {
+			this.#load(i.a, INT);
+		}
+		this.#op(WASM.end);
+		this.#forgetCaptured();
+		this.#know(i.a, INT, true);
+	}
+
+	// ---- arithmetic
+
+	#operandMask(operand: Operand): number {
+		if ('register' in operand) {
+			return this.#known(operand.register).mask;
+		}
+		return operand.int === undefined ? FLOAT : INT;
+	}
+
+	#constantOf(operand: Operand): bigint | undefined {
+		return 'register' in operand ? this.#known(operand.register).constant : operand.int;
+	}
+
+	#pushInteger(operand: Operand): this {
+		const constant = this.#constantOf(operand);
+		if (constant === undefined && 'register' in operand) {
+			return this.#pushBits(operand);
+		}
+		return this.#i64(constant ?? 0n);
+	}
+
+	// The operand as a float, giving the instruction to the interpreter when it's no number
+	#pushNumber(pc: number, operand: Operand): this {
+		if (!('register' in operand)) {
+			return this.#f64(operand.float);
+		}
+		const { mask } = this.#known(operand.register);
+		if (mask === FLOAT) {
+			return this.#pushFloat(operand.register);
+		}
+		if (mask === INT) {
+			return this.#pushBits(operand).#op(WASM.f64ConvertI64S);
+		}
+		this.#isType(operand, FLOAT).#op(WASM.if, F64).#pushFloat(operand.register)
+			.#op(WASM.else);
+		if ((mask & ~NUMBER) !== 0) {
+			this.#pushTag(operand).#i32(TAGS.get(INT) ?? 0).#op(WASM.i32Ne)
+				.#bailIf(pc);
+		}
+		return this.#pushBits(operand).#op(WASM.f64ConvertI64S, WASM.end);
+	}
+
+	// Leaves whether the operands are both integers, unless that's known: then leaves nothing, and returns true
+	#knownIntegers(...operands: Operand[]): boolean {
+		let known = true;
+		for (const operand of operands) {
+			if ((!('register' in operand) || this.#operandMask(operand) === INT)) {
+				continue;
+			}
+
+			this.#isType(operand, INT);
+			if (!known) {
+				this.#op(WASM.i32And);
+			}
+			known = false;
+		}
+		return known;
+	}
+
+	// An arithmetic instruction, which the interpreter runs again for anything but numbers, to go on to the MMBIN after
+	// it. Returns false when it always does.
+	#arith(pc: number, to: number, op: number, left: Operand, right: Operand): boolean {
+		// a negation is of the right operand, with 0 as the left
+		const negation = op === OP.UNM;
+		const arith: Arith = negation ? { int: 'sub', float: 'sub' } : ARITH[op] ?? {};
+		const registers = [left, right].filter(operand => 'register' in operand);
+		for (const { register } of registers) {
+			this.#cache(register);
+		}
+		const [leftMask, rightMask] = [this.#operandMask(left) & NUMBER, this.#operandMask(right) & NUMBER];
+		const canInt = arith.int !== undefined && (leftMask & rightMask & INT) !== 0;
+		const canFloat = arith.float !== undefined && !(canInt && leftMask === INT && rightMask === INT);
+		if (leftMask === 0 || rightMask === 0 || (!canInt && !canFloat)) {
+			this.#bail(pc);
+			return false;
+		}
+		let result = FLOAT;
+		if (canInt) {
+			result = canFloat ? NUMBER : INT;
+			const known = this.#knownIntegers(left, right);
+			if (canFloat) {
+				this.#op(WASM.if, VOID);
+			} else if (!known) {
+				this.#op(WASM.i32Eqz).#bailIf(pc);
+			}
+			this.#intOp(pc, arith.int ?? 'add', left, right);
+			this.#writeNumber(to, INT, () => this.#get(INT_X), result);
+			if (canFloat) {
+				this.#op(WASM.else);
+			}
+		}
+		if (canFloat) {
+			if (negation) {
+				this.#pushNumber(pc, right).#op(WASM.f64Neg).#set(FLOAT_X);
+			} else {
+				this.#floatOp(pc, arith.float ?? 'add', left, right);
+			}
+			this.#writeNumber(to, FLOAT, () => this.#get(FLOAT_X), result);
+			if (canInt) {
+				this.#op(WASM.end);
+			}
+		}
+		for (const { register } of registers) {
+			// the code only went on with numbers
+			if (register !== to) {
+				this.#refine(register, result === INT ? INT : NUMBER);
+			}
+		}
+		this.#know(to, result, true);
+		return true;
+	}
+
+	// X := left op right, for integers, giving the instruction to the interpreter to raise division by zero
+	#intOp(pc: number, op: IntOp, left: Operand, right: Operand): void {
+		const simple = INT_WASM[op];
+		if (simple !== undefined) {
+			this.#pushInteger(left).#pushInteger(right).#op(simple)
+				.#set(INT_X);
+			return;
+		}
+		const constant = this.#constantOf(right);
+		if (op === 'shl' || op === 'shr') {
+			this.#pushInteger(left).#set(INT_X);
+			if (constant !== undefined) {
+				this.#shiftBy(op === 'shl' ? constant : -constant);
+			} else if (op === 'shl') {
+				this.#pushInteger(right).#set(INT_Y).#shiftLeft();
+			} else {
+				this.#i64(0n).#pushInteger(right).#op(WASM.i64Sub)
+					.#set(INT_Y)
+					.#shiftLeft();
+			}
+			return;
+		}
+		if (constant !== undefined && constant > 0n) {
+			this.#divideBy(op === 'mod', left, constant);
+			return;
+		}
+		this.#pushInteger(left).#set(INT_X).#pushInteger(right)
+			.#set(INT_Y);
+		this.#get(INT_Y).#op(WASM.i64Eqz).#bailIf(pc);
+		// m % -1 is 0 and m // -1 is -m, which wasm would trap on for the smallest integer
+		this.#get(INT_Y).#i64(-1n).#op(WASM.i64Eq, WASM.if, VOID);
+		if (op === 'mod') {
+			this.#i64(0n).#set(INT_X).#op(WASM.else);
+			// r = m % n; if (r != 0 && (r ^ n) < 0) r += n
+			this.#get(INT_X).#get(INT_Y).#op(WASM.i64RemS)
+				.#set(INT_Z);
+			this.#get(INT_Z).#op(WASM.i64Eqz, WASM.i32Eqz).#get(INT_Z)
+				.#get(INT_Y)
+				.#op(WASM.i64Xor)
+				.#i64(0n)
+				.#op(WASM.i64LtS, WASM.i32And, WASM.if, VOID);
+			this.#get(INT_Z).#get(INT_Y).#op(WASM.i64Add)
+				.#set(INT_Z)
+				.#op(WASM.end);
+		} else {
+			this.#i64(0n).#get(INT_X).#op(WASM.i64Sub)
+				.#set(INT_X)
+				.#op(WASM.else);
+			// q = m / n; if ((m ^ n) < 0 && q * n != m) q -= 1
+			this.#get(INT_X).#get(INT_Y).#op(WASM.i64DivS)
+				.#set(INT_Z);
+			this.#get(INT_X).#get(INT_Y).#op(WASM.i64Xor)
+				.#i64(0n)
+				.#op(WASM.i64LtS);
+			this.#get(INT_Z).#get(INT_Y).#op(WASM.i64Mul)
+				.#get(INT_X)
+				.#op(WASM.i64Ne, WASM.i32And, WASM.if, VOID);
+			this.#get(INT_Z).#i64(1n).#op(WASM.i64Sub)
+				.#set(INT_Z)
+				.#op(WASM.end);
+		}
+		this.#get(INT_Z).#set(INT_X).#op(WASM.end);
+	}
+
+	// X := left % divisor or left // divisor, rounding down, for a positive constant
+	#divideBy(modulo: boolean, left: Operand, divisor: bigint): void {
+		if ((divisor & (divisor - 1n)) === 0n) {
+			this.#pushInteger(left);
+			if (modulo) {
+				this.#i64(divisor - 1n).#op(WASM.i64And).#set(INT_X);
+			} else {
+				this.#i64(BigInt(divisor.toString(2).length - 1)).#op(WASM.i64ShrS).#set(INT_X);
+			}
+			return;
+		}
+		this.#pushInteger(left).#set(INT_Y).#get(INT_Y)
+			.#i64(divisor)
+			.#op(WASM.i64RemS)
+			.#set(INT_Z);
+		// when the remainder is negative, it goes up by the divisor, and the quotient down by one
+		if (modulo) {
+			this.#get(INT_Z).#get(INT_Z).#i64(63n)
+				.#op(WASM.i64ShrS)
+				.#i64(divisor)
+				.#op(WASM.i64And, WASM.i64Add)
+				.#set(INT_X);
+		} else {
+			this.#get(INT_Y).#i64(divisor).#op(WASM.i64DivS)
+				.#get(INT_Z)
+				.#i64(63n)
+				.#op(WASM.i64ShrS, WASM.i64Add)
+				.#set(INT_X);
+		}
+	}
+
+	// X := luaV_shiftl(X, by)
+	#shiftBy(by: bigint): void {
+		if (by >= 64n || by <= -64n) {
+			this.#i64(0n).#set(INT_X);
+		} else if (by < 0n) {
+			this.#get(INT_X).#i64(-by).#op(WASM.i64ShrU)
+				.#set(INT_X);
+		} else {
+			this.#get(INT_X).#i64(by).#op(WASM.i64Shl)
+				.#set(INT_X);
+		}
+	}
+
+	// X := luaV_shiftl(X, Y): left for positive Y, logical right for negative, 0 past 63
+	#shiftLeft(): void {
+		this.#get(INT_Y).#i64(0n).#op(WASM.i64LtS, WASM.if, I64);
+		this.#get(INT_X).#i64(0n).#get(INT_Y)
+			.#op(WASM.i64Sub, WASM.i64ShrU)
+			.#i64(0n)
+			.#get(INT_Y)
+			.#i64(-64n)
+			.#op(WASM.i64GtS, WASM.select);
+		this.#op(WASM.else);
+		this.#get(INT_X).#get(INT_Y).#op(WASM.i64Shl)
+			.#i64(0n)
+			.#get(INT_Y)
+			.#i64(64n)
+			.#op(WASM.i64LtS, WASM.select);
+		this.#op(WASM.end).#set(INT_X);
+	}
+
+	// F := left op right, for numbers that aren't both integers, or an operation on floats alone
+	#floatOp(pc: number, op: FloatOp, left: Operand, right: Operand): void {
+		const simple = FLOAT_WASM[op];
+		this.#pushNumber(pc, left);
+		if (op === 'pow' && 'float' in right && right.float === 2) {
+			// as luai_numpow does
+			this.#set(FLOAT_X).#get(FLOAT_X).#get(FLOAT_X)
+				.#op(WASM.f64Mul)
+				.#set(FLOAT_X);
+			return;
+		}
+		this.#pushNumber(pc, right);
+		if (simple !== undefined) {
+			this.#op(simple);
+		} else if (op === 'idiv') {
+			this.#op(WASM.f64Div, WASM.f64Floor);
+		} else {
+			this.#call(op === 'mod' ? 'fmod' : 'pow');
+		}
+		this.#set(FLOAT_X);
+	}
+
+	compile(): FunctionBody | undefined {
+		const bytecode = new Map(this.#blocks.map(block => [block.id, targets(block)]));
+		const shape = structure(bytecode, this.#entry);
+		if (!shape) {
+			return undefined;
+		}
+		const { loops, outer } = findLoops(bytecode, shape);
+		this.#loops = loops;
+		this.#outer = outer;
+		this.#findWanted();
+		const compiled = new Map(this.#analyze().entries().map(([block, next]) => [block, [...next, ...this.#innerLoops(block)]]));
+		this.#shape = structure(compiled, this.#entry);
+		if (!this.#shape) {
+			return undefined;
+		}
+
+		this.#startBody();
+		this.#get(CI).#memory(WASM.i32Load, 0).#set(POINTER);
+		this.#get(POINTER).#i32(SLOT).#op(WASM.i32Add)
+			.#set(BASE);
+		const { constants, code, closure } = this.#uses;
+		if (constants || code || closure) {
+			this.#get(POINTER).#memory(WASM.i32Load, 0).#set(CL);
+		}
+		if (constants || code) {
+			this.#get(CL).#memory(WASM.i32Load, CL_P).#set(AUX);
+		}
+		if (constants) {
+			this.#get(AUX).#memory(WASM.i32Load, P_K).#set(CONSTANTS);
+		}
+		if (code) {
+			this.#get(AUX).#memory(WASM.i32Load, P_CODE).#set(CODE);
+		}
+		this.#tree(this.#entry, []);
+		this.#op(WASM.unreachable);
+		return this.#body;
 	}
 }
 
-/** Compiles the functions with loops in the given modules into 'module', adding their indices to 'table'. */
-export function compileBaseline(chunks: Map<string, Proto>, module: BaselineModule, table: number[], skip: Set<Proto>): BaselineInfo[] {
-	const type: FuncType = { params: [I32, I32, I32], results: [I32] };
+/** Compiles the functions in the given modules into 'module', adding their indices to 'table'. */
+function isWorthCompiling({ code }: Proto): boolean {
+	if (code.length <= MAX_STRAIGHT_CODE) {
+		return true;
+	}
+	const loops = code.some((word) => {
+		const { op, sj } = decode(word);
+		return op === OP.FORLOOP || op === OP.TFORLOOP || (op === OP.JMP && sj < 0);
+	});
+	return loops && code.length <= MAX_CODE;
+}
+
+export function compileBaseline(chunks: Map<string, Proto>, module: BaselineModule, table: number[]): BaselineInfo[] {
 	const infos: BaselineInfo[] = [];
 	for (const [name, main] of chunks) {
 		for (const node of protoNodes(main)) {
 			// a main chunk runs once, when its module loads, which the build's snapshot usually does
-			if (node.proto === main || skip.has(node.proto) || !loops(node.proto)) {
+			if (node.proto === main || !isWorthCompiling(node.proto)) {
 				continue;
 			}
 			const body = new FunctionCompiler(node.proto, module).compile();
-			table.push(module.add(type, body));
+			if (!body) {
+				continue;
+			}
+
+			table.push(module.add(COMPILED_TYPE, body));
 			infos.push({ module: name, path: node.path, line: node.proto.linedefined, name: functionName(node), slot: table.length - 1 });
 		}
 	}

@@ -149,16 +149,6 @@ export class LinkedRuntime implements BaselineModule {
 		}
 	}
 
-	#typeIndex(type: FuncType): number {
-		const key = typeKey(type);
-		const index = this.#types.indexOf(key);
-		if (index !== -1) {
-			return index;
-		}
-		this.#types.push(key);
-		this.#added.push(type);
-		return this.#types.length - 1;
-	}
 
 	#encodeSection(id: number, payload: Uint8Array, table: number[]): Bytes {
 		const out = new Bytes();
@@ -208,8 +198,19 @@ export class LinkedRuntime implements BaselineModule {
 		return out;
 	}
 
+	typeIndex(type: FuncType): number {
+		const key = typeKey(type);
+		const index = this.#types.indexOf(key);
+		if (index !== -1) {
+			return index;
+		}
+		this.#types.push(key);
+		this.#added.push(type);
+		return this.#types.length - 1;
+	}
+
 	add(type: FuncType, body: FunctionBody): number {
-		this.#functions.push({ type: this.#typeIndex(type), body });
+		this.#functions.push({ type: this.typeIndex(type), body });
 		return this.#functionCount + this.#functions.length - 1;
 	}
 

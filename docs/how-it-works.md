@@ -4,7 +4,7 @@
 src/*.lua --workers-lua build--> build/worker.js --wrangler--> Worker
                                    ├─ build/snapshot.bin        (the VM with your modules loaded, recorded at build time)
                                    ├─ build/kernels.wasm        (numeric functions compiled ahead of time, if any)
-                                   ├─ build/lua-core.wasm       (the runtime with your functions that loop compiled in, if any)
+                                   ├─ build/lua-core.wasm       (the runtime with your other functions compiled in, if any)
                                    ├─ workers-lua/runtime       (the JavaScript host)
                                    └─ workers-lua/lua-core.wasm (Lua 5.5 + the bridge, prebuilt)
 ```
@@ -75,13 +75,13 @@ local function fib(n)
 end
 ```
 
-These go in `build/kernels.wasm`, specialized for integer and float arguments. Called with numbers, they run at the speed of compiled code. Called with anything else, or when they'd raise an error or recurse very deep, the interpreter runs the call instead, so the results and errors are Lua's.
+These go in `build/kernels.wasm`, specialized for integer and float arguments. Called with numbers, they run at the speed of compiled code. Called with anything else, or when they'd raise an error or recurse very deep, the interpreter runs the call instead, so the results and errors are Lua's. A function whose compiled version keeps turning calls down goes on as the code below.
 
 `workers-lua build` lists the functions it compiled.
 
-### Functions with loops
+### Everything else
 
-Every other function with a loop compiles too, if it's in your modules. workers-lua's own library doesn't, and neither does a module's top level, which runs once.
+The other functions in your modules compile too, except long ones without a loop, which would add more to the upload than they'd save. workers-lua's own library doesn't compile this way, and neither does a module's top level, which runs once.
 
 These are linked into a copy of the runtime in `build/`, which `worker.js` imports in place of the prebuilt one. Being in the same wasm module makes their calls into the runtime several times cheaper than calls between modules.
 
@@ -90,14 +90,17 @@ Each instruction runs its common case in compiled code:
 - arithmetic and comparisons on numbers
 - fields and array slots that exist
 - `#` of a string
+- `==` between strings, and between a table and itself
 - numeric loops, and `pairs` and `ipairs` loops
-- calls to C functions such as `string.byte` or `table.insert`
+- calls to other compiled functions, and to C functions such as `string.byte` or `table.insert`
 
-Anything else, such as a metamethod or a key a table lacks, goes to the interpreter from that instruction, and the function goes back to compiled code at its next loop. So here too, the results and errors are Lua's.
+Other cases, such as a key a table lacks or a table's `__index`, call the runtime from compiled code. The rest, such as an arithmetic metamethod or an error, goes to the interpreter from that instruction, and the function goes back to compiled code at its next loop. So here too, the results and errors are Lua's.
 
-A call to a Lua function goes through the interpreter as well, so loops that mostly call Lua functions gain little.
+How much faster that is than interpreting depends on what the code does:
 
-Loops over arrays and fields run about twice as fast as interpreted. Loops that spend their time making strings or tables, like `/strings` in the [benchmarks](performance.md), gain 20 to 30%.
+- Loops over arrays and fields run about three to four times as fast.
+- Code that mostly calls functions and methods runs two to three times as fast.
+- Code that spends its time in the library or making strings, like `/strings` in the [benchmarks](performance.md), gains up to 50%.
 
 ## Patches to Lua
 
@@ -107,6 +110,9 @@ The wasm build patches Lua for speed (`PATCHES` in `scripts/build-wasm.ts`):
 - Integers turn into strings without `printf`.
 - `..` with a number, and `table.concat` of strings, each build their result in one pass.
 - `table.sort` without a comparison function sorts arrays of only integers, floats or strings directly.
+- Table constructors with named fields, like `{ x = 1, y = 2 }`, lay their fields out once and copy that for each table after (`csrc/constructor.h`).
+- A coroutine that yields in a loop goes on in the loop's compiled code, without starting the interpreter.
+- Patterns look characters up in bitmaps (`csrc/pattern.h`), and skip to where their first item can match.
 - Collected JavaScript values are released without a protected call.
 
 None of these change what Lua code sees, except that `next`'s invalid key error gains the loop's position.

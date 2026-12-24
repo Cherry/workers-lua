@@ -32,6 +32,7 @@ cd bench/apps/rust && ../../../node_modules/.bin/wrangler deploy --dry-run --out
 node bench/apps/verify.ts   # checks every bundle in bench/out answers each route correctly
 node bench/run.ts           # measures them, printing a table and writing bench/results.json
 node bench/vm.ts            # times lua.wasm alone in Node
+node bench/cpu.ts           # times CPU-bound Lua (bench/programs) in Node, interpreted and compiled
 ```
 
 `run.ts` runs each bundle in workerd through Miniflare. It measures:
@@ -42,3 +43,5 @@ node bench/vm.ts            # times lua.wasm alone in Node
 - **request times:** a driver Worker calls the app through a service binding in batches of sequential requests, and the best of several rounds is reported. workerd's clock only advances across I/O, in whole milliseconds, so only a batch's mean is meaningful.
 
 Apps take turns in each round, and in going first, so neither a change in the machine's load nor the order falls on one app. The numbers still vary a few percent from run to run.
+
+To see what a change does to `cpu.ts`, run it with `--save before`, make the change, and run it with `--compare before`. It also times some fixed JavaScript, to allow for the machine running faster or slower the second time.

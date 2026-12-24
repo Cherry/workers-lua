@@ -1,5 +1,5 @@
 // Ahead-of-time compilation, which needs no C compiler: numeric functions become kernels in kernels.wasm, which links
-// against lua.wasm when the Worker starts, and functions with loops are linked into a copy of lua.wasm.
+// against lua.wasm when the Worker starts, and the rest are linked into a copy of lua.wasm.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -24,7 +24,7 @@ export interface Kernel {
 export interface AotOptions {
 	/** lua.wasm or lua-core.wasm, the runtime the Worker runs */
 	runtimeFile: string;
-	/** which modules' functions with loops to compile */
+	/** which modules' functions to compile into the runtime */
 	baseline: (name: string) => boolean;
 }
 
@@ -68,11 +68,11 @@ function compileAot(chunks: Map<string, Uint8Array>, options: AotOptions): { ker
 
 	const module = new Module();
 	const table: number[] = [];
-	const compiled = compileKernels(protos, module, table);
+	const compiledKernels = compileKernels(protos, module, table);
 	let kernels: Uint8Array<ArrayBuffer> | undefined;
 	if (table.length > 0) {
 		const manifest: AotManifest = { modules: {} };
-		for (const kernel of compiled.kernels) {
+		for (const kernel of compiledKernels) {
 			entry(manifest, kernel.module)?.kernels.push([kernel.path, kernel.slot]);
 		}
 		kernels = encodeModule({ types: module.types, functions: module.functions, table, tags: [0, 0], custom: [{ name: AOT_SECTION, data: manifestData(manifest) }] });
@@ -81,7 +81,7 @@ function compileAot(chunks: Map<string, Uint8Array>, options: AotOptions): { ker
 
 	const linked = new LinkedRuntime(fs.readFileSync(options.runtimeFile));
 	const slots: number[] = [];
-	const functions = compileBaseline(new Map([...protos].filter(([name]) => options.baseline(name))), linked, slots, compiled.protos);
+	const functions = compileBaseline(new Map([...protos].filter(([name]) => options.baseline(name))), linked, slots);
 	let runtime: Uint8Array<ArrayBuffer> | undefined;
 	if (functions.length > 0) {
 		const manifest: AotManifest = { modules: {} };
@@ -97,7 +97,7 @@ function compileAot(chunks: Map<string, Uint8Array>, options: AotOptions): { ker
 	return {
 		kernels,
 		runtime,
-		infos: compiled.kernels.map(({ module: name, line, name: local }) => {
+		infos: compiledKernels.map(({ module: name, line, name: local }) => {
 			return { module: name, line, name: local };
 		}),
 	};

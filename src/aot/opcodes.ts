@@ -12,6 +12,15 @@ export const OP = {
 	LOADNIL: 8,
 	GETUPVAL: 9,
 	SETUPVAL: 10,
+	GETTABUP: 11,
+	GETTABLE: 12,
+	GETI: 13,
+	GETFIELD: 14,
+	SETTABUP: 15,
+	SETTABLE: 16,
+	SETI: 17,
+	SETFIELD: 18,
+	NEWTABLE: 19,
 	SELF: 20,
 	ADDI: 21,
 	ADDK: 22,
@@ -44,7 +53,10 @@ export const OP = {
 	UNM: 49,
 	BNOT: 50,
 	NOT: 51,
+	LEN: 52,
+	CONCAT: 53,
 	CLOSE: 54,
+	TBC: 55,
 	JMP: 56,
 	EQ: 57,
 	LT: 58,
@@ -67,8 +79,11 @@ export const OP = {
 	TFORPREP: 75,
 	TFORCALL: 76,
 	TFORLOOP: 77,
+	SETLIST: 78,
 	CLOSURE: 79,
 	VARARG: 80,
+	ERRNNIL: 82,
+	VARARGPREP: 83,
 	EXTRAARG: 84,
 } as const;
 
@@ -134,14 +149,14 @@ export function writes(code: Uint32Array, pc: number): [number, number] | undefi
 			return [i.a, i.a + 3];
 		}
 		case OP.SETUPVAL:
-		case 15: case 16: case 17: case 18: // SETTABUP, SETTABLE, SETI, SETFIELD
+		case OP.SETTABUP: case OP.SETTABLE: case OP.SETI: case OP.SETFIELD:
 		case OP.MMBIN: case OP.MMBINI: case OP.MMBINK:
-		case OP.CLOSE: case 55: // TBC
+		case OP.CLOSE: case OP.TBC:
 		case OP.JMP:
 		case OP.EQ: case OP.LT: case OP.LE: case OP.EQK: case OP.EQI:
 		case OP.LTI: case OP.LEI: case OP.GTI: case OP.GEI: case OP.TEST:
 		case OP.TAILCALL: case OP.RETURN: case OP.RETURN0: case OP.RETURN1:
-		case 78: case 82: case 83: case OP.EXTRAARG: { // SETLIST, ERRNNIL, VARARGPREP
+		case OP.SETLIST: case OP.ERRNNIL: case OP.VARARGPREP: case OP.EXTRAARG: {
 			return undefined;
 		}
 		default: {

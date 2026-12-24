@@ -510,9 +510,183 @@ function M.gc()
 	emit(n <= 100)
 end
 
+local fields
+function fields(t)
+	local list = {}
+	for k, v in pairs(t) do
+		list[#list + 1] = tostring(k) .. '=' .. (type(v) == 'table' and fields(v) or tostring(v))
+	end
+	table.sort(list)
+	return #t .. ' ' .. table.concat(list, ',')
+end
+
+local function several(n)
+	return table.unpack({ 'p', 'q', 'r' }, 1, n)
+end
+
+local function collect(v)
+	collectgarbage()
+	return v
+end
+
+-- each constructor runs several times, as the second time lays its fields out for later ones
+function M.constructors()
+	for i = 1, 4 do
+		local maybe
+		if i % 2 == 0 then
+			maybe = i
+		end
+		emit(fields({ x = i, y = maybe, z = maybe }))
+		emit(fields({ a = i, b = i, c = i, d = i, e = i, f = i, g = i, h = i, i = i }))
+		emit(fields({ x = i, [i] = i, ['k' .. i] = i, x2 = maybe }))
+		emit(fields({ x = 1, x = i, x = maybe }))
+		emit(fields({ i, i, n = i, several(i % 4) }))
+		emit(fields({ several(i - 1) }), fields({ several(i - 1), several(i - 1) }))
+		emit(fields({ x = collect(i), y = collect(maybe), z = collect(i), w = { x = collect(i) } }))
+		-- fields that come later, where the constructor's register holds other tables
+		local later = { p = i }
+		later.q, later.r, later.s = i, maybe, i
+		emit(fields(later))
+		local other = { p = maybe }
+		other.t = i
+		other.p = nil
+		other.p = i
+		emit(fields(other))
+	end
+	-- a metamethod set after a lookup found none, in a key the constructor left without a value
+	for i = 1, 4 do
+		local none
+		local meta = { __index = none, __newindex = none, __eq = none, __len = none }
+		local t, same = setmetatable({}, meta), setmetatable({}, meta)
+		emit(t.x, t == same, #t)
+		t.x = i
+		meta.__index = function(_, k)
+			return k .. i
+		end
+		meta.__newindex = function(self, k, v)
+			rawset(self, k .. '!', v)
+		end
+		meta.__eq = function()
+			return true
+		end
+		emit(t.x, t.y, t == same, t ~= same)
+		t.y = i
+		emit(fields(t))
+		-- a node without a value in a table whose metatable has __newindex
+		local target = setmetatable({ v = none, w = i }, meta)
+		target.v = i
+		emit(fields(target))
+	end
+end
+
+function M.equality()
+	local a, b, short, long = {}, {}, 'ab', ('x'):rep(100)
+	local values = { a, b, short, 'a' .. 'b', long, ('x'):rep(100), print, emit, 1, 1.0, 0 / 0, true, false, coroutine.running() }
+	for _, x in ipairs(values) do
+		local row = {}
+		for i, y in ipairs(values) do
+			row[i] = x == y and 1 or 0
+		end
+		emit(table.concat(row))
+	end
+end
+
+-- coroutines that go on at the end of each kind of loop
+function M.resumes()
+	local yield = coroutine.yield
+	local bodies = {
+		function()
+			for i = 3, 1, -1 do
+				yield(i)
+			end
+		end,
+		function()
+			for i = 1, 2, 0.5 do
+				yield(i)
+			end
+		end,
+		function()
+			for i = math.maxinteger - 1, math.maxinteger do
+				yield(i)
+			end
+		end,
+		function()
+			local i = 0
+			while i < 3 do
+				i = i + 1
+				yield(i)
+			end
+			return 'end'
+		end,
+		function()
+			local i = 0
+			repeat
+				i = i + 1
+				yield(i)
+			until i == 3
+			for j = 1, 3 do
+				for k = 1, 2 do
+					yield(j * k)
+				end
+			end
+			return several(3)
+		end,
+		function()
+			for i = 1, 3 do
+				if i == 3 then
+					error('at ' .. i)
+				end
+				yield(yield(i))
+			end
+		end,
+		function()
+			local function inner(n)
+				for i = 1, n do
+					yield(n * 10 + i)
+				end
+				return n
+			end
+			local sum = 0
+			for i = 1, 3 do
+				sum = sum + inner(i)
+			end
+			for i = 1, 2 do
+				local ok, e = pcall(function()
+					for j = 1, 2 do
+						yield(i + j)
+					end
+					error({})
+				end)
+				yield(ok, type(e))
+			end
+			return sum
+		end,
+	}
+	for n, body in ipairs(bodies) do
+		local co = coroutine.create(body)
+		repeat
+			local results = table.pack(coroutine.resume(co, n))
+			emit(table.unpack(results, 1, results.n))
+		until coroutine.status(co) == 'dead'
+	end
+end
+
 function M.run()
 	out = {}
-	for _, name in ipairs({ 'arith', 'constants', 'tables', 'fields', 'strings', 'loops', 'calls', 'coroutines', 'gc' }) do
+	for _, name in ipairs({
+		'arith',
+		'constants',
+		'tables',
+		'fields',
+		'strings',
+		'loops',
+		'calls',
+		'coroutines',
+		'resumes',
+		'constructors',
+		'equality',
+		'gc',
+	}) do
 		emit('#' .. name)
 		local ok, e = pcall(M[name])
 		if not ok then
