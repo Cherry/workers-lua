@@ -1,4 +1,4 @@
-// Checks that functions with loops, compiled by src/aot/baseline.ts, give the interpreter's results.
+// Checks that functions compiled by src/aot/baseline.ts give the interpreter's results.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -96,18 +96,54 @@ describe('compiled functions', () => {
 		expect(await response.text()).toBe('vk1:1,vk2:2,vk3:3,vk4:4,vk5:5');
 	}, 30000);
 
-	it('leave out main chunks and functions without loops', async () => {
+	it('go on in a loop whose body made the stack grow', async () => {
+		// only a new state's stack is small enough for the first call to move it
+		const root = project(`
+			local function flatten(value, out)
+				if type(value) == 'table' then
+					for _, item in ipairs(value) do flatten(item, out) end
+				else
+					out[#out + 1] = tostring(value)
+				end
+			end
+			return { run = function()
+				local out, rows = {}, {}
+				for i = 1, 5 do rows[i] = { i, { 'a', { 'b' }, 'c' } } end
+				flatten(rows, out)
+				return table.concat(out, ' ')
+			end }
+		`);
+		const result = await build({ root, snapshot: false });
+		const { main } = load(bytecode(result), result);
+		expect(main.run?.()).toBe('1 a b c 2 a b c 3 a b c 4 a b c 5 a b c');
+	}, 30000);
+
+	it('go on after an error that a function called from JavaScript catches', async () => {
+		// inside a coroutine, which JavaScript's calls run in, catching an error leaves none of the wasm frames
+		const root = project(`
+			return { run = function()
+				local caught = 0
+				for i = 1, 10 do
+					if not pcall(error, 'e') then caught = caught + i end
+				end
+				return caught
+			end }
+		`);
+		const result = await build({ root, snapshot: false });
+		const { main } = load(bytecode(result), result);
+		expect(main.run?.()).toBe(55);
+	}, 30000);
+
+	it('leave out main chunks', async () => {
 		const root = project(`
 			local t = {}
 			for i = 1, 3 do t[i] = i end
-			local function plain(s) return s .. '!' end
-			return { plain = plain, looped = function(s) for _ = 1, 2 do s = s .. '?' end return s end }
+			return { join = function(s) return s .. #t end }
 		`);
 		const result = await build({ root, snapshot: false });
 		const { vm, main } = load(bytecode(result), result);
-		expect(main.plain?.('a')).toBe('a!');
 		expect(vm.compiledRuns()).toBe(0);
-		expect(main.looped?.('a')).toBe('a??');
+		expect(main.join?.('a')).toBe('a3');
 		expect(vm.compiledRuns()).toBe(1);
 	}, 30000);
 });

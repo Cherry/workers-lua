@@ -1618,6 +1618,9 @@ class SpecCompiler {
 					fall,
 				};
 			}
+			case 'tforloop': {
+				throw new Unsupported('generic for loop');
+			}
 			case 'forprep': {
 				return this.#forprep(decode(code[term.pc] ?? 0).a, term.enter, term.skip);
 			}
@@ -2275,19 +2278,13 @@ export interface KernelInfo {
 	slot: number;
 }
 
-export interface Compiled {
-	kernels: KernelInfo[];
-	/** the prototypes with kernels */
-	protos: Set<Proto>;
-}
-
 function addKernel(kernels: Map<ProtoNode, Kernel>, module: string, candidate: Candidate): void {
 	const { node, upvalues } = candidate;
 	kernels.set(node, { id: kernels.size, module, node, proto: node.proto, upvalues, blocks: basicBlocks(node.proto.code), specs: [] });
 }
 
 /** Finds and compiles the kernels in the given chunks' functions into module, adding their entries to table. */
-export function compileKernels(chunks: Map<string, Proto>, module: Module, table: number[]): Compiled {
+export function compileKernels(chunks: Map<string, Proto>, module: Module, table: number[]): KernelInfo[] {
 	const kernels = new Map<ProtoNode, Kernel>();
 	for (const [name, main] of chunks) {
 		for (const candidate of findCandidates(main)) {
@@ -2374,7 +2371,7 @@ export function compileKernels(chunks: Map<string, Proto>, module: Module, table
 
 	const live = kernels.values().filter(kernel => kernel.specs.some(spec => !spec.failed && paramCombos(kernel.proto.numparams).some(params => params.join('') === spec.params.join('')))).toArray();
 	if (live.length === 0) {
-		return { kernels: [], protos: new Set() };
+		return [];
 	}
 	for (const spec of specs) {
 		if (!spec.failed) {
@@ -2400,6 +2397,6 @@ export function compileKernels(chunks: Map<string, Proto>, module: Module, table
 		table.push(module.add(entryType, body));
 		infos.push({ module: kernel.module, path: kernel.node.path, line: kernel.proto.linedefined, name: functionName(kernel.node), slot: table.length - 1 });
 	}
-	return { kernels: infos, protos: new Set(live.map(kernel => kernel.proto)) };
+	return infos;
 }
 

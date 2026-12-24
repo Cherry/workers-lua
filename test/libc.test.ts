@@ -201,3 +201,91 @@ describe('memory', () => {
 			return tostring(total)`)).toBe('5368709120');
 	});
 });
+
+// csrc/pattern.h replaces lstrlib.c's own matching of characters
+describe('patterns', () => {
+	it('match each class, its complement and sets of them as ctype has them for ASCII', async () => {
+		// the bytes from each first to each last, for a, c, d, g, l, p, s, u, w and x
+		const classes = [
+			[[65, 90], [97, 122]],
+			[[0, 31], [127, 127]],
+			[[48, 57]],
+			[[33, 126]],
+			[[97, 122]],
+			[[33, 47], [58, 64], [91, 96], [123, 126]],
+			[[9, 13], [32, 32]],
+			[[65, 90]],
+			[[48, 57], [65, 90], [97, 122]],
+			[[48, 57], [65, 70], [97, 102]],
+		];
+		const expected = classes.flatMap((ranges) => {
+			const matching: number[] = [];
+			const others: number[] = [];
+			for (let byte = 0; byte < 256; byte++) {
+				const matches = ranges.some(([first = 0, last = 0]) => byte >= first && byte <= last);
+				(matches ? matching : others).push(byte);
+			}
+			return [matching, others, matching, others, matching].map(bytes => bytes.join(' '));
+		});
+		expect(await lines(`
+			local function matching(pattern)
+				local found = {}
+				for byte = 0, 255 do
+					if string.char(byte):find(pattern) then found[#found + 1] = byte end
+				end
+				add(table.concat(found, ' '))
+			end
+			for class in ('acdglpsuwx'):gmatch('.') do
+				matching('%' .. class)
+				matching('%' .. class:upper())
+				matching('[%' .. class .. ']')
+				matching('[^%' .. class .. ']')
+				matching('[^%' .. class:upper() .. ']')
+			end`)).toBe(expected.join('\n'));
+	});
+
+	it('read sets, and repeat and skip to items, as stock Lua does', async () => {
+		expect(await lines(`
+			add(('a-]^%z'):gsub('[]%-]', '.'), ('a^b'):find('[b^]'), ('x-y'):match('[a-]'), ('m]'):match('[^]]'))
+			add(('key = value ; other=1'):match('^(%w+)%s*=%s*(%w+)'), ('aaab'):match('a-b'), ('aaa'):match('^(a*)(a+)(a?)$'))
+			add(('THE (quick) fox'):find('%((%a+)%)'), ('hello world'):gsub('o', { o = '0' }), ('abc'):gsub('', '-'), ('abc'):gsub('%w', '%0%0', 2))
+			add(('THE (quick) fox'):gsub('%f[%a]%a+', string.lower), ('f(a(b)c)d'):match('%b()'), ('x'):rep(600):find('[yz]'))
+			add(('x'):rep(600, ',') :gsub('[,]', ';') == ('x'):rep(600, ';'), (' 1, 2,3 '):gsub('%s*(%d)%s*', '<%1>'))
+			add(pcall(string.find, 'a', '[a'))
+			add(pcall(string.find, 'a', '%'))
+			add(pcall(string.match, 'a', '(a'))`)).toBe([
+			'a..^%z 2 - m',
+			'key aaab aa a ',
+			'5 hell0 w0rld -a-b-c- aabbc 2',
+			'the (quick) fox (a(b)c) nil',
+			'true <1>,<2>,<3> 3',
+			'false malformed pattern (missing \']\')',
+			'false malformed pattern (ends with \'%\')',
+			'false unfinished capture',
+		].join('\n'));
+	});
+
+	it('gives x ^ 0.5 what pow does at its edges', async () => {
+		expect(await lines('for _, x in ipairs({ -0.0, 0.0, -1/0, 1/0, 2.25 }) do add(1 / (x ^ 0.5)) end')).toBe('inf\ninf\n0.0\n0.0\n0.66666666666666663');
+	});
+});
+
+describe('constructors', () => {
+	it('give tables their own fields when a new function takes a freed one\'s memory', async () => {
+		// csrc/constructor.h keeps a constructor's fields by its address
+		expect(await lines(`
+			local wrong = 0
+			for i = 1, 2000 do
+				-- padded, for every function's code to be as long and so go where another's was
+				local fields, padding = {}, (' other = i'):rep(15 - i % 16)
+				for j = 1, i % 16 + 1 do fields[j] = 'k' .. (i + j) % 40 .. ' = i' end
+				local make = load('local t, other for i = 1, 3 do t = {' .. table.concat(fields, ',') .. '}' .. padding .. ' end return t')
+				local count = 0
+				for _, v in pairs(make()) do count = count + v end
+				if count ~= 3 * #fields then wrong = wrong + 1 end
+				make = nil
+				if i % 10 == 0 then collectgarbage() end
+			end
+			add(wrong)`)).toBe('0');
+	});
+});

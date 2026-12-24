@@ -6,8 +6,8 @@ Request times are the mean of thousands of sequential requests, made by another 
 
 | | Lua | Rust | cgull | JS |
 | --- | ---: | ---: | ---: | ---: |
-| upload, gzip | 157 KiB | 78 KiB | 33 KiB | 1 KiB |
-| upload | 418 KiB | 222 KiB | 89 KiB | 2 KiB |
+| upload, gzip | 163 KiB | 78 KiB | 33 KiB | 1 KiB |
+| upload | 431 KiB | 222 KiB | 89 KiB | 2 KiB |
 | workerd startup | 209 ms | 200 ms | 200 ms | 214 ms |
 | first request | 17 ms | 10 ms | 11 ms | 7 ms |
 | `GET /` text | 178 µs | 198 µs | 212 µs | 152 µs |
@@ -25,7 +25,7 @@ Request times are the mean of thousands of sequential requests, made by another 
 
 **Loops over tables and strings gain less.** `/strings` runs 20 to 30% faster compiled than interpreted. It takes about 1.1 times as long as Rust and twice as long as JavaScript, and beats C. Most of its time goes on making and interning 10,000 strings, which compiling can't skip.
 
-**It's the largest bundle.** lua-core.wasm carries an interpreter, the standard library and libc in 113 KiB gzipped. The snapshot adds 33 KiB, and compiled functions a few KiB. That's well within Workers' limits, at about twice Rust's. `--no-snapshot` brings it to about 136 KiB, with a first request 6 to 9 ms slower.
+**It's the largest bundle.** lua-core.wasm carries an interpreter, the standard library and libc in 115 KiB gzipped. The snapshot adds 33 KiB, and compiled functions a few KiB. That's well within Workers' limits, at about twice Rust's. `--no-snapshot` brings it to about 136 KiB, with a first request 6 to 9 ms slower.
 
 **The first request is slower.** It takes 17 ms, against 10 ms for Rust and 7 ms for JavaScript, because it compiles the interpreter's wasm as it runs: about 120 functions, mostly the 28 KB interpreter loop. The snapshot already skips booting the VM. Starting the VM as the module loads instead measured slower overall in workerd.
 

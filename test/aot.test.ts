@@ -88,7 +88,7 @@ describe('ahead-of-time kernels', () => {
 		const first = await build({ root });
 		expect(first.kernels.length).toBeGreaterThan(0);
 		expect(fs.readFileSync(first.outFile, 'utf8')).toContain('import kernels from \'./kernels.wasm\';');
-		fs.writeFileSync(path.join(root, 'src', 'main.lua'), 'return { f = function(s) return s .. "!" end }');
+		fs.writeFileSync(path.join(root, 'src', 'main.lua'), 'return { greeting = "hello" }');
 		const second = await build({ root });
 		expect(second.kernels).toEqual([]);
 		expect(second.kernelsFile).toBeUndefined();

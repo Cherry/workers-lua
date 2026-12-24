@@ -5,7 +5,8 @@ export type Constant =
 	| { type: 'boolean'; value: boolean; }
 	| { type: 'integer'; value: bigint; }
 	| { type: 'float'; value: number; }
-	| { type: 'string'; value: string; };
+	/** long: not interned, as strings past 40 bytes aren't */
+	| { type: 'string'; value: string; long: boolean; };
 
 export interface Upvalue {
 	instack: boolean;
@@ -154,7 +155,7 @@ function readConstants(reader: Reader): Constant[] {
 			}
 			case VSHRSTR:
 			case VLNGSTR: {
-				constants.push({ type: 'string', value: reader.string() ?? '' });
+				constants.push({ type: 'string', value: reader.string() ?? '', long: tag === VLNGSTR });
 				break;
 			}
 			default: {

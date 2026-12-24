@@ -1,13 +1,15 @@
 /*
-** table.sort without a comparison function, for an array of only integers, only floats or only strings (the patch to
-** ltablib.c in scripts/build-wasm.ts). No Lua code can run while comparing those, so they're sorted as C values rather
-** than through the Lua stack.
+** table.sort (the patch to ltablib.c in scripts/build-wasm.ts). Without a comparison function, an array of only integers,
+** only floats or only strings is sorted as C values rather than through the Lua stack, as no Lua code can run while
+** comparing those. The rest is ltablib.c's to sort, with the steps at the end of this file.
 */
 #include <stdlib.h>
 #include <string.h>
 
 #include "lua.h"
 
+#include "ldo.h"
+#include "lgc.h"
 #include "lobject.h"
 #include "lstate.h"
 #include "ltable.h"
@@ -119,4 +121,44 @@ int wl_sortplain(lua_State *L, lua_Integer count) {
 	}
 	free(buffer);
 	return 1;
+}
+
+/* lua_geti(L, 1, i) in table.sort, whose table is at stack index 1 */
+void wl_sortget(lua_State *L, lua_Integer i) {
+	const TValue *o = s2v(L->ci->func.p + 1);
+	if (ttistable(o)) {
+		lu_byte tag;
+		luaH_fastgeti(hvalue(o), i, s2v(L->top.p), tag);
+		if (!tagisempty(tag)) {
+			L->top.p++;
+			return;
+		}
+	}
+	lua_geti(L, 1, i);
+}
+
+/* lua_seti(L, 1, i) in table.sort */
+void wl_sortset(lua_State *L, lua_Integer i) {
+	const TValue *o = s2v(L->ci->func.p + 1);
+	TValue *value = s2v(L->top.p - 1);
+	int done;
+	luaV_fastseti(o, i, value, done);
+	if (done == HOK) {
+		luaV_finishfastset(L, o, value);
+		L->top.p--;
+	} else {
+		lua_seti(L, 1, i);
+	}
+}
+
+/* Whether table.sort's function, at stack index 2, says the value at index a goes before the one at b, both from the top */
+int wl_sortless(lua_State *L, int a, int b) {
+	StkId top = L->top.p;
+	setobjs2s(L, top, L->ci->func.p + 2);
+	setobjs2s(L, top + 1, top + a);
+	setobjs2s(L, top + 2, top + b);
+	L->top.p = top + 3;
+	luaD_callnoyield(L, top, 1);
+	L->top.p--;
+	return !l_isfalse(s2v(L->top.p));
 }

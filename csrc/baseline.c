@@ -1,16 +1,14 @@
 /*
-** Runs Lua functions compiled ahead of time to straight wasm (src/aot/baseline.ts), from the project's kernels.wasm.
+** Runs Lua functions compiled ahead of time to straight wasm (src/aot/baseline.ts), linked into the project's lua.wasm.
 **
-** Compiled code does what the interpreter would, an instruction at a time, on the same Lua stack, but only along each
-** instruction's common path. Anything else (a metamethod, an error, a call to a Lua function, an instruction it
-** doesn't compile) returns the instruction's index, and the interpreter runs the function from there. The interpreter
-** calls back in at a function's start, after calls and at loop back-edges (the patch to lvm.c in
-** scripts/build-wasm.ts). The helpers here are the parts compiled code calls rather than inlines, each returning 0,
-** with nothing changed, when the interpreter should run the instruction instead.
+** Compiled code does what the interpreter would, on the same Lua stack. Where it can't (an arithmetic metamethod, an
+** error, an instruction it doesn't compile), it returns the instruction's index, and the interpreter runs the function
+** from there, calling back in where each loop starts over (the patch to lvm.c in scripts/build-wasm.ts). The helpers
+** here are the parts compiled code calls rather than inlines.
 */
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "lua.h"
@@ -21,6 +19,7 @@
 #include "lfunc.h"
 #include "lgc.h"
 #include "lobject.h"
+#include "lopcodes.h"
 #include "lstate.h"
 #include "lstring.h"
 #include "ltable.h"
@@ -29,31 +28,27 @@
 
 #define EXPORT(name) __attribute__((export_name(#name)))
 
-/* a prototype flag lobject.h leaves free (aot.c has 0x80), set on prototypes with compiled code */
-#define WL_PF_BASE 0x40
-
 /* what compiled code returns when a C function it called yielded by returning (see the ldo.c patch) */
 #define BASE_YIELDED (-1)
 /* compiled code's result when it called a Lua function, which the interpreter runs from its start */
 #define BASE_CALLED (-2)
-
-/* lvm.c's limit on __index chains */
-#define MAXTAGLOOP 2000
+/* compiled code's result when the function returned */
+#define BASE_RETURNED (-3)
 
 /* the layout src/aot/baseline.ts compiles against */
 _Static_assert(sizeof(StackValue) == 16 && offsetof(TValue, tt_) == 8, "TValue");
-_Static_assert(offsetof(CallInfo, func) == 0 && offsetof(CallInfo, u.l.savedpc) == 16 && offsetof(CallInfo, u.l.trap) == 20, "CallInfo");
+_Static_assert(offsetof(CallInfo, func) == 0 && offsetof(CallInfo, top) == 4 && offsetof(CallInfo, previous) == 8 && offsetof(CallInfo, next) == 12 && offsetof(CallInfo, u.l.savedpc) == 16 && offsetof(CallInfo, u.l.trap) == 20 && offsetof(CallInfo, callstatus) == 32, "CallInfo");
 _Static_assert(offsetof(LClosure, p) == 12 && offsetof(LClosure, upvals) == 16, "LClosure");
-_Static_assert(offsetof(Proto, k) == 48 && offsetof(Proto, code) == 52, "Proto");
+_Static_assert(offsetof(Proto, numparams) == 6 && offsetof(Proto, maxstacksize) == 8 && offsetof(Proto, k) == 48 && offsetof(Proto, code) == 52 && offsetof(Proto, wl_code) == 84 && offsetof(Proto, wl_direct) == 92, "Proto");
 _Static_assert(offsetof(UpVal, v) == 8, "UpVal");
 _Static_assert(offsetof(GCObject, marked) == 5, "GCObject");
 _Static_assert(offsetof(TString, shrlen) == 7 && offsetof(TString, hash) == 8 && offsetof(TString, u.lnglen) == 12, "TString");
-_Static_assert(offsetof(Table, lsizenode) == 7 && offsetof(Table, asize) == 8 && offsetof(Table, array) == 12 && offsetof(Table, node) == 16 && offsetof(Table, metatable) == 20, "Table");
+_Static_assert(offsetof(Table, flags) == 6 && maskflags == 0x3F && offsetof(Table, lsizenode) == 7 && offsetof(Table, asize) == 8 && offsetof(Table, array) == 12 && offsetof(Table, node) == 16 && offsetof(Table, metatable) == 20, "Table");
 _Static_assert(sizeof(Node) == 24 && offsetof(Node, u.key_tt) == 9 && offsetof(Node, u.next) == 12 && offsetof(Node, u.key_val) == 16, "Node");
 _Static_assert(sizeof(unsigned) == 4, "lenhint size");
 _Static_assert(BLACKBIT == 5 && WHITEBITS == 0x18, "GC colors");
-_Static_assert(LUA_VSHRSTR == 0x04 && LUA_VLNGSTR == 0x14 && LUA_VTABLE == 0x05 && BIT_ISCOLLECTABLE == 0x40, "tags");
-_Static_assert(((PF_VAHID | PF_VATAB | PF_FIXED | 0x80) & WL_PF_BASE) == 0, "WL_PF_BASE is free");
+_Static_assert(LUA_VSHRSTR == 0x04 && LUA_VLNGSTR == 0x14 && LUA_VTABLE == 0x05 && LUA_VLCL == 0x06 && BIT_ISCOLLECTABLE == 0x40, "tags");
+_Static_assert(offsetof(lua_State, top) == 8 && offsetof(lua_State, ci) == 16 && offsetof(lua_State, stack_last) == 20 && offsetof(lua_State, hookmask) == 116 && offsetof(lua_State, wl_depth) == 120, "lua_State");
 
 typedef int32_t (*Compiled)(lua_State *L, CallInfo *ci, int32_t pc);
 
@@ -63,96 +58,331 @@ int wl_floatforloop(lua_State *L, StkId ra);
 void wl_pushclosure(lua_State *L, Proto *p, UpVal **encup, StkId base, StkId ra);
 int wl_next(lua_State *L);
 int wl_ipairsaux(lua_State *L);
-int wl_int2str(char *buff, lua_Integer i);
+int wl_join(lua_State *L, int total);
+Table *wl_newtable(lua_State *L, StkId ra, const Instruction *pc, unsigned array, unsigned hash);
 
 lua_State *wl_main_state(void);
 
-/* compiled functions by prototype, in an open-addressed table */
-typedef struct {
-	const Proto *proto;
-	Compiled fn;
-} Entry;
-
-static Entry *entries;
-static size_t capacity;
-static size_t count;
 static int32_t runs;
 
-static size_t slot(const Proto *p) {
-	return ((uintptr_t)p >> 3) * 2654435761u;
-}
+/* past this, compiled code leaves calls to the interpreter, which doesn't use the wasm stack for them (MAX_DEPTH in
+   src/aot/baseline.ts) */
+#define MAXDEPTH 160
 
-static Compiled lookup(const Proto *p) {
-	static const Proto *last;
-	static Compiled lastfn;
-	/* bytecode keeps a prototype's flags, so load() can make a flagged prototype when nothing is attached */
-	if (capacity == 0) {
-		return NULL;
-	}
-	if (p == last) {
-		return lastfn;
-	}
-	for (size_t i = slot(p) & (capacity - 1);; i = (i + 1) & (capacity - 1)) {
-		if (entries[i].proto == p || entries[i].proto == NULL) {
-			last = p;
-			lastfn = entries[i].fn;
-			return lastfn;
-		}
-	}
-}
-
-static int insert(const Proto *p, Compiled fn) {
-	if ((count + 1) * 2 > capacity) {
-		size_t size = capacity == 0 ? 16 : capacity * 2;
-		Entry *grown = calloc(size, sizeof(Entry));
-		if (grown == NULL) {
-			return 0;
-		}
-		Entry *old = entries;
-		size_t oldcapacity = capacity;
-		entries = grown;
-		capacity = size;
-		count = 0;
-		for (size_t i = 0; i < oldcapacity; i++) {
-			if (old[i].proto != NULL) {
-				insert(old[i].proto, old[i].fn);
-			}
-		}
-		free(old);
-	}
-	size_t i = slot(p) & (capacity - 1);
-	while (entries[i].proto != NULL && entries[i].proto != p) {
-		i = (i + 1) & (capacity - 1);
-	}
-	if (entries[i].proto == NULL) {
-		count++;
-	}
-	entries[i].proto = p;
-	entries[i].fn = fn;
-	return 1;
+/* function pointers are table indices in wasm */
+static Compiled compiled(const Proto *p) {
+	return (Compiled)(uintptr_t)p->wl_code;
 }
 
 /*
 ** For luaV_execute, with ci->u.l.savedpc at the next instruction to run: runs compiled code from there, leaving savedpc
-** where the interpreter goes on. Returns 1 when a C function yielded, so luaV_execute returns as OP_CALL would, and 2
-** when it called a Lua function, now L->ci, for luaV_execute to start.
+** where the interpreter goes on. Returns 1 when a C function yielded, so luaV_execute returns as OP_CALL would, 2 when
+** it called a Lua function, now L->ci, for luaV_execute to start, and 3 when the function returned.
 */
 int wl_base_run(lua_State *L, CallInfo *ci) {
 	const Proto *p = ci_func(ci)->p;
-	Compiled fn = lookup(p);
-	if (fn == NULL) {
+	runs++;
+	int32_t pc = compiled(p)(L, ci, (int32_t)(ci->u.l.savedpc - p->code));
+	if (l_likely(pc >= 0)) {
+		ci->u.l.savedpc = p->code + pc;
 		return 0;
 	}
-	runs++;
-	int32_t pc = fn(L, ci, (int32_t)(ci->u.l.savedpc - p->code));
-	if (pc == BASE_YIELDED) {
-		return 1;
+	return -pc;
+}
+
+/*
+** For ldo.c's unroll, with ci going on after a yield: a loop that yields in each iteration is often back at its start by
+** then, where compiled code can go on without starting the interpreter. Returns 0 when luaV_execute has to run L->ci.
+*/
+int wl_resume(lua_State *L, CallInfo *ci) {
+	const Instruction *pc = ci->u.l.savedpc;
+	if (ci_func(ci)->p->wl_code == 0 || L->hookmask || ci->u.l.trap) {
+		return 0;
 	}
-	if (pc == BASE_CALLED) {
-		return 2;
+	if (GET_OPCODE(*pc) == OP_JMP && GETARG_sJ(*pc) < 0) {
+		pc += GETARG_sJ(*pc) + 1;
+	} else if (GET_OPCODE(*pc) == OP_FORLOOP) {
+		StkId ra = ci->func.p + 1 + GETARG_A(*pc);
+		if (!ttisinteger(s2v(ra + 1)) || ivalue(s2v(ra)) == 0) {
+			return 0;
+		}
+		chgivalue(s2v(ra), intop(-, ivalue(s2v(ra)), 1));
+		chgivalue(s2v(ra + 2), intop(+, ivalue(s2v(ra + 2)), ivalue(s2v(ra + 1))));
+		pc += 1 - GETARG_Bx(*pc);
+	} else {
+		return 0;
 	}
-	ci->u.l.savedpc = p->code + pc;
-	return 0;
+	ci->u.l.savedpc = pc;
+	int next = wl_base_run(L, ci);
+	return next == -BASE_YIELDED || next == -BASE_RETURNED;
+}
+
+/* whether compiled code can run a function it calls, in a frame of the wasm stack */
+static int canrun(const lua_State *L) {
+	return L->wl_depth < MAXDEPTH && !L->hookmask;
+}
+
+/*
+** Takes a call of the function in ci to its end, from what its compiled code returned. The caller has counted it in
+** L->wl_depth. Returns 1, or BASE_YIELDED.
+*/
+EXPORT(wl_b_finish) int32_t wl_b_finish(lua_State *L, CallInfo *ci, int32_t pc) {
+	while (pc == BASE_CALLED && L->ci == ci) {
+		/* a tail call put another function in the same frame */
+		const Proto *p = ci_func(ci)->p;
+		if (p->wl_code == 0) {
+			pc = 0;
+		} else {
+			ci->u.l.trap = 0; /* C functions use the same memory */
+			pc = compiled(p)(L, ci, 0);
+		}
+	}
+	if (pc >= 0 || pc == BASE_CALLED) {
+		/* the interpreter goes on from there, up to this function's return */
+		if (pc >= 0) {
+			ci->u.l.savedpc = ci_func(ci)->p->code + pc;
+		}
+		ci->callstatus |= CIST_FRESH;
+		luaV_execute(L, L->ci);
+		pc = L->status == LUA_YIELD ? BASE_YIELDED : BASE_RETURNED;
+	}
+	L->wl_depth--;
+	return pc == BASE_RETURNED ? 1 : pc;
+}
+
+/* Runs the Lua function in ci from its start to its end. Returns 1, or BASE_YIELDED. */
+static int32_t runfunction(lua_State *L, CallInfo *ci) {
+	const Proto *p = ci_func(ci)->p;
+	int32_t pc = 0;
+	L->wl_depth++;
+	if (p->wl_code != 0) {
+		runs++;
+		ci->u.l.trap = 0;
+		pc = compiled(p)(L, ci, 0);
+	}
+	return wl_b_finish(L, ci, pc);
+}
+
+/*
+** luaD_precall for a compiled function called with nothing in the way (a full stack, a hook, a kernel to try first):
+** returns its frame, or NULL to take the general way
+*/
+static CallInfo *enter(lua_State *L, StkId func, int nresults) {
+	const Proto *p = clLvalue(s2v(func))->p;
+	CallInfo *ci = L->ci->next;
+	if (p->wl_direct == 0 || ci == NULL || !canrun(L) || L->stack_last.p - L->top.p <= p->maxstacksize) {
+		return NULL;
+	}
+	ci->func.p = func;
+	ci->top.p = func + 1 + p->maxstacksize;
+	ci->callstatus = (l_uint32)(nresults + 1);
+	ci->u.l.savedpc = p->code;
+	L->ci = ci;
+	for (StkId end = func + 1 + p->numparams; L->top.p < end; L->top.p++) {
+		setnilvalue(s2v(L->top.p));
+	}
+	return ci;
+}
+
+/* For ldo.c's calls from C: calls a compiled function, or returns 0 */
+int wl_call(lua_State *L, StkId func, int nresults) {
+	CallInfo *ci = ttisLclosure(s2v(func)) ? enter(L, func, nresults) : NULL;
+	if (ci == NULL) {
+		return 0;
+	}
+	/* after an error, lua_resume may have the interpreter go on from this frame, which returns to C */
+	ci->callstatus |= CIST_FRESH;
+	runfunction(L, ci);
+	return 1;
+}
+
+/* For ldo.c, which has C functions' calls to Lua functions: luaV_execute(L, ci), entering compiled code directly */
+void wl_execute(lua_State *L, CallInfo *ci) {
+	if (ci_func(ci)->p->wl_code != 0 && canrun(L)) {
+		runfunction(L, ci);
+	} else {
+		luaV_execute(L, ci);
+	}
+}
+
+/*
+** Library functions compiled code calls without a frame for them, when their arguments are what they mostly are. The
+** functions themselves do the rest, and raise the errors.
+*/
+int wl_type(lua_State *L);
+int wl_tostring(lua_State *L);
+int wl_setmetatable(lua_State *L);
+int wl_byte(lua_State *L);
+int wl_sub(lua_State *L);
+int wl_floor(lua_State *L);
+int wl_max(lua_State *L);
+int wl_min(lua_State *L);
+int wl_tinsert(lua_State *L);
+
+enum { NOT_KNOWN,
+	TYPE,
+	TOSTRING,
+	SETMETATABLE,
+	BYTE,
+	SUB,
+	FLOOR,
+	MAX,
+	MIN,
+	TINSERT };
+
+/* which of them a C function is, by its index in the function table */
+#define KNOWN_SIZE 2048
+static lu_byte known[KNOWN_SIZE];
+
+static void know(lua_CFunction f, lu_byte which) {
+	uintptr_t index = (uintptr_t)f;
+	/* hidden from the optimizer, which folds known + f to an address with the function's own number, not its table index */
+	__asm__("" : "+r"(index));
+	if (index < KNOWN_SIZE) {
+		known[index] = which;
+	}
+}
+
+static void knowfunctions(void) {
+	know(wl_type, TYPE);
+	know(wl_tostring, TOSTRING);
+	know(wl_setmetatable, SETMETATABLE);
+	know(wl_byte, BYTE);
+	know(wl_sub, SUB);
+	know(wl_floor, FLOOR);
+	know(wl_max, MAX);
+	know(wl_min, MIN);
+	know(wl_tinsert, TINSERT);
+}
+
+/* A string position from the end when negative, as string.sub and string.byte take them; 0 is before the string */
+static lua_Integer position(lua_Integer at, size_t len) {
+	if (at >= 0) {
+		return at;
+	}
+	return -at > (lua_Integer)len || at == LUA_MININTEGER ? 0 : (lua_Integer)len + at + 1;
+}
+
+/*
+** Does what the library function f would with the n arguments after ra, leaving its result at ra. Returns 0, having done
+** nothing, when f has to be called, or 1 plus its number of results.
+*/
+static int callknown(lua_State *L, lua_CFunction f, StkId ra, int n) {
+	if ((uintptr_t)f >= KNOWN_SIZE || L->hookmask) {
+		return 0;
+	}
+	TValue *result = s2v(ra);
+	const TValue *a = s2v(ra + 1);
+	const TValue *b = s2v(ra + 2);
+	switch (known[(uintptr_t)f]) {
+		case TYPE: {
+			if (n < 1) {
+				return 0;
+			}
+			setsvalue2s(L, ra, luaS_new(L, ttypename(ttype(a))));
+			break;
+		}
+		case TOSTRING: {
+			/* a number's metatable may have __tostring */
+			if (n != 1 || !ttisnumber(a) || G(L)->mt[LUA_TNUMBER] != NULL) {
+				return 0;
+			}
+			setobj2s(L, ra, a);
+			luaO_tostring(L, result);
+			break;
+		}
+		case SETMETATABLE: {
+			if (n != 2 || !ttistable(a) || !ttistable(b) || hvalue(a)->metatable != NULL) {
+				return 0;
+			}
+			Table *t = hvalue(a);
+			t->metatable = hvalue(b);
+			luaC_objbarrier(L, obj2gco(t), hvalue(b));
+			luaC_checkfinalizer(L, obj2gco(t), hvalue(b));
+			setobj2s(L, ra, a);
+			return 2;
+		}
+		case BYTE: {
+			if (n < 1 || n > 2 || !ttisstring(a) || (n == 2 && !ttisinteger(b))) {
+				return 0;
+			}
+			size_t len = tsslen(tsvalue(a));
+			lua_Integer at = position(n == 2 ? ivalue(b) : 1, len);
+			if (at < 1 || at > (lua_Integer)len) {
+				return 0;
+			}
+			setivalue(result, (unsigned char)getstr(tsvalue(a))[at - 1]);
+			return 2;
+		}
+		case SUB: {
+			if (n < 2 || n > 3 || !ttisstring(a) || !ttisinteger(b) || (n == 3 && !ttisinteger(s2v(ra + 3)))) {
+				return 0;
+			}
+			size_t len = tsslen(tsvalue(a));
+			lua_Integer from = position(ivalue(b), len);
+			lua_Integer to = position(n == 3 ? ivalue(s2v(ra + 3)) : -1, len);
+			if (from < 1) {
+				from = 1;
+			}
+			if (to > (lua_Integer)len) {
+				to = (lua_Integer)len;
+			}
+			if (from == 1 && to == (lua_Integer)len) {
+				setobj2s(L, ra, a);
+				return 2;
+			}
+			setsvalue2s(L, ra, from > to ? luaS_newliteral(L, "") : luaS_newlstr(L, getstr(tsvalue(a)) + from - 1, (size_t)(to - from + 1)));
+			break;
+		}
+		case FLOOR: {
+			lua_Integer floored;
+			if (n != 1) {
+				return 0;
+			}
+			if (ttisinteger(a)) {
+				setobj2s(L, ra, a);
+			} else if (ttisfloat(a) && lua_numbertointeger(floor(fltvalue(a)), &floored)) {
+				setivalue(result, floored);
+			} else {
+				return 0;
+			}
+			return 2;
+		}
+		case MAX:
+		case MIN: {
+			const TValue *from = a;
+			if (n != 2) {
+				return 0;
+			}
+			if (ttisinteger(a) && ttisinteger(b)) {
+				from = (known[(uintptr_t)f] == MAX ? ivalue(a) < ivalue(b) : ivalue(b) < ivalue(a)) ? b : a;
+			} else if (ttisfloat(a) && ttisfloat(b)) {
+				from = (known[(uintptr_t)f] == MAX ? fltvalue(a) < fltvalue(b) : fltvalue(b) < fltvalue(a)) ? b : a;
+			} else {
+				return 0;
+			}
+			setobj2s(L, ra, from);
+			return 2;
+		}
+		case TINSERT: {
+			if (n != 2 || !ttistable(a) || hvalue(a)->metatable != NULL) {
+				return 0;
+			}
+			Table *t = hvalue(a);
+			TValue value;
+			setobj(L, &value, b);
+			luaH_setint(L, t, l_castU2S(luaH_getn(L, t) + 1), &value);
+			luaC_barrierback(L, obj2gco(t), &value);
+			return 1;
+		}
+		default: {
+			return 0;
+		}
+	}
+	/* the result is a string, which may be new */
+	L->top.p = ra + 1;
+	luaC_condGC(L, (void)0, (void)0);
+	return 2;
 }
 
 /* Attaches the compiled function at table index 'fn' to a prototype, as wl_aot_attach does kernels */
@@ -166,20 +396,16 @@ EXPORT(wl_base_attach) int32_t wl_base_attach(const char *name, size_t namelen, 
 		return 0;
 	}
 	Proto *p = clLvalue(s2v(L->top.p - 1))->p;
-	/* the prototype must outlive its entry, which a freed one's address could otherwise reach */
-	luaL_ref(L, LUA_REGISTRYINDEX);
-	lua_pop(L, 1);
+	lua_pop(L, 2);
 	for (int32_t i = 0; i < depth; i++) {
 		if (path[i] < 0 || path[i] >= p->sizep) {
 			return 0;
 		}
 		p = p->p[path[i]];
 	}
-	/* function pointers are table indices in wasm */
-	if (!insert(p, (Compiled)(uintptr_t)fn)) {
-		return 0;
-	}
-	p->flag |= WL_PF_BASE;
+	p->wl_code = (unsigned)fn;
+	p->wl_direct = p->wl_kernel == 0 ? p->wl_code : 0;
+	knowfunctions();
 	return 1;
 }
 
@@ -194,136 +420,108 @@ static void savestate(lua_State *L, CallInfo *ci, const Instruction *savedpc) {
 	L->top.p = ci->top.p;
 }
 
-/* A table's value for a key that has none, unless __index has something to say */
-/* ra := t[key] for a key t lacks, through __index tables as luaV_finishget goes, or 0 where that would call a function */
-static int absent(lua_State *L, Table *t, const TValue *key, StkId ra) {
-	for (int loop = 0; loop < MAXTAGLOOP; loop++) {
-		const TValue *tm = fasttm(L, t->metatable, TM_INDEX);
-		if (tm == NULL) {
-			setnilvalue(s2v(ra));
-			return 1;
-		}
-		if (!ttistable(tm)) {
-			return 0;
-		}
-		t = hvalue(tm);
-		TValue value;
-		lu_byte tag = luaH_get(t, key, &value);
-		if (!tagisempty(tag)) {
-			setobj2s(L, ra, &value);
-			return 1;
-		}
-	}
-	return 0;
-}
-
-/* ra := v[key] for a value other than a table, such as a string's method, when its __index is a table */
-static int indexed(lua_State *L, const TValue *v, const TValue *key, StkId ra) {
-	const TValue *tm = luaT_gettmbyobj(L, v, TM_INDEX);
-	if (!ttistable(tm)) {
-		return 0;
-	}
-	TValue value;
-	lu_byte tag = luaH_get(hvalue(tm), key, &value);
-	if (tagisempty(tag)) {
-		return absent(L, hvalue(tm), key, ra);
-	}
-	setobj2s(L, ra, &value);
-	return 1;
+/* ra := t[key] when it isn't simply there, as luaV_execute does */
+static void finishget(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, const TValue *t, TValue *key, lu_byte tag) {
+	savestate(L, ci, savedpc);
+	luaV_finishget(L, t, key, ra, tag);
 }
 
 /* ra := t[key] (OP_GETTABLE) */
-EXPORT(wl_b_gettable) int32_t wl_b_gettable(lua_State *L, StkId ra, const TValue *t, const TValue *key) {
-	TValue value;
+EXPORT(wl_b_gettable) void wl_b_gettable(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, const TValue *t, TValue *key) {
 	lu_byte tag;
-	if (!ttistable(t)) {
-		return indexed(L, t, key, ra);
-	}
 	if (ttisinteger(key)) {
-		luaH_fastgeti(hvalue(t), ivalue(key), &value, tag);
+		luaV_fastgeti(t, ivalue(key), s2v(ra), tag);
 	} else {
-		tag = luaH_get(hvalue(t), key, &value);
+		luaV_fastget(t, key, s2v(ra), luaH_get, tag);
 	}
 	if (tagisempty(tag)) {
-		return absent(L, hvalue(t), key, ra);
+		finishget(L, ci, savedpc, ra, t, key, tag);
 	}
-	setobj2s(L, ra, &value);
-	return 1;
 }
 
 /* ra := t[key] for an integer key (OP_GETI) */
-EXPORT(wl_b_geti) int32_t wl_b_geti(lua_State *L, StkId ra, const TValue *t, int64_t key) {
+EXPORT(wl_b_geti) void wl_b_geti(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, const TValue *t, int64_t key) {
 	TValue k;
 	setivalue(&k, key);
-	return wl_b_gettable(L, ra, t, &k);
+	wl_b_gettable(L, ci, savedpc, ra, t, &k);
+}
+
+/* luaH_getshortstr, inline: the value of a short string key that has one, or NULL */
+static inline const TValue *field(const Table *t, const TString *key) {
+	const Node *n = gnode(t, lmod(key->hash, sizenode(t)));
+	for (;;) {
+		if (keyisshrstr(n) && keystrval(n) == key) {
+			return isempty(gval(n)) ? NULL : gval(n);
+		}
+		int next = gnext(n);
+		if (next == 0) {
+			return NULL;
+		}
+		n += next;
+	}
 }
 
 /* ra := t[key] for a short string key (OP_GETFIELD, OP_GETTABUP, OP_SELF) */
-EXPORT(wl_b_getfield) int32_t wl_b_getfield(lua_State *L, StkId ra, const TValue *t, TString *key) {
-	TValue value;
+EXPORT(wl_b_getfield) void wl_b_getfield(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, const TValue *t, TString *key) {
+	lu_byte tag = LUA_VNOTABLE;
+	const TValue *of = t;
+	/* a method, or another field an object's class has, is in the first or second table */
+	for (int level = 0; level < 4 && ttistable(of); level++) {
+		const Table *h = hvalue(of);
+		const TValue *value = field(h, key);
+		if (value != NULL) {
+			setobj2s(L, ra, value);
+			return;
+		}
+		Table *mt = h->metatable;
+		of = checknoTM(mt, TM_INDEX) ? NULL : field(mt, G(L)->tmname[TM_INDEX]);
+		if (of == NULL) {
+			if (mt != NULL) {
+				mt->flags |= 1u << TM_INDEX; /* as luaT_gettm does */
+			}
+			setnilvalue(s2v(ra));
+			return;
+		}
+		tag = LUA_VEMPTY;
+	}
 	TValue k;
-	if (!ttistable(t)) {
-		setsvalue(L, &k, key);
-		return indexed(L, t, &k, ra);
-	}
-	lu_byte tag = luaH_getshortstr(hvalue(t), key, &value);
-	if (tagisempty(tag)) {
-		setsvalue(L, &k, key);
-		return absent(L, hvalue(t), &k, ra);
-	}
-	setobj2s(L, ra, &value);
-	return 1;
-}
-
-/* t[key] := value, for a table, without its __newindex (luaV_finishset's table case) */
-static int finishset(lua_State *L, CallInfo *ci, const Instruction *savedpc, const TValue *t, TValue *key, TValue *value, int hres) {
-	if (hres == HOK) {
-		luaV_finishfastset(L, t, value);
-		return 1;
-	}
-	Table *h = hvalue(t);
-	/* a nil or NaN key raises an error the interpreter words */
-	if (ttisnil(key) || (ttisfloat(key) && luai_numisnan(fltvalue(key))) || fasttm(L, h->metatable, TM_NEWINDEX) != NULL) {
-		return 0;
-	}
-	savestate(L, ci, savedpc);
-	sethvalue2s(L, L->top.p, h); /* anchor 't' */
-	L->top.p++;
-	luaH_finishset(L, h, key, value, hres);
-	L->top.p--;
-	invalidateTMcache(h);
-	luaC_barrierback(L, obj2gco(h), value);
-	return 1;
+	setsvalue(L, &k, key);
+	finishget(L, ci, savedpc, ra, t, &k, tag);
 }
 
 /* t[key] := value (OP_SETTABLE, OP_SETI with the key in a register) */
-EXPORT(wl_b_settable) int32_t wl_b_settable(lua_State *L, CallInfo *ci, const Instruction *savedpc, const TValue *t, TValue *key, TValue *value) {
+EXPORT(wl_b_settable) void wl_b_settable(lua_State *L, CallInfo *ci, const Instruction *savedpc, const TValue *t, TValue *key, TValue *value) {
 	int hres;
-	if (!ttistable(t)) {
-		return 0;
-	}
 	if (ttisinteger(key)) {
-		luaH_fastseti(hvalue(t), ivalue(key), value, hres);
+		luaV_fastseti(t, ivalue(key), value, hres);
 	} else {
-		hres = luaH_pset(hvalue(t), key, value);
+		luaV_fastset(t, key, value, hres, luaH_pset);
 	}
-	return finishset(L, ci, savedpc, t, key, value, hres);
+	if (hres == HOK) {
+		luaV_finishfastset(L, t, value);
+	} else {
+		savestate(L, ci, savedpc);
+		luaV_finishset(L, t, key, value, hres);
+	}
 }
 
 /* t[key] := value for an integer key (OP_SETI) */
-EXPORT(wl_b_seti) int32_t wl_b_seti(lua_State *L, CallInfo *ci, const Instruction *savedpc, const TValue *t, int64_t key, TValue *value) {
+EXPORT(wl_b_seti) void wl_b_seti(lua_State *L, CallInfo *ci, const Instruction *savedpc, const TValue *t, int64_t key, TValue *value) {
 	TValue k;
 	setivalue(&k, key);
-	return wl_b_settable(L, ci, savedpc, t, &k, value);
+	wl_b_settable(L, ci, savedpc, t, &k, value);
 }
 
 /* t[key] := value for a short string key (OP_SETFIELD, OP_SETTABUP) */
-EXPORT(wl_b_setfield) int32_t wl_b_setfield(lua_State *L, CallInfo *ci, const Instruction *savedpc, const TValue *t, TValue *key, TValue *value) {
-	if (!ttistable(t)) {
-		return 0;
+EXPORT(wl_b_setfield) void wl_b_setfield(lua_State *L, CallInfo *ci, const Instruction *savedpc, const TValue *t, TValue *key, TValue *value) {
+	int hres;
+	luaV_fastset(t, tsvalue(key), value, hres, luaH_psetshortstr);
+	if (hres == HOK) {
+		luaV_finishfastset(L, t, value);
+	} else {
+		savestate(L, ci, savedpc);
+		luaV_finishset(L, t, key, value, hres);
 	}
-	int hres = luaH_psetshortstr(hvalue(t), tsvalue(key), value);
-	return finishset(L, ci, savedpc, t, key, value, hres);
 }
 
 /* The write barriers compiled code calls when the object is black, as luaC_barrier and luaC_barrierback check */
@@ -335,55 +533,37 @@ EXPORT(wl_b_barrierback) void wl_b_barrierback(lua_State *L, GCObject *t, const 
 	luaC_barrierback(L, t, v);
 }
 
-/* ra := #rb for a table without __len (OP_LEN; compiled code does strings) */
-EXPORT(wl_b_len) int32_t wl_b_len(lua_State *L, StkId ra, const TValue *rb) {
-	if (!ttistable(rb) || fasttm(L, hvalue(rb)->metatable, TM_LEN) != NULL) {
-		return 0;
-	}
-	setivalue(s2v(ra), l_castU2S(luaH_getn(L, hvalue(rb))));
-	return 1;
+/* ra := #rb (OP_LEN) */
+EXPORT(wl_b_len) void wl_b_len(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, const TValue *rb) {
+	savestate(L, ci, savedpc);
+	luaV_objlen(L, ra, rb);
 }
 
 /* ra := ra .. ... .. ra+n-1 of strings and numbers (OP_CONCAT) */
 EXPORT(wl_b_concat) int32_t wl_b_concat(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t n) {
-	/* short string .. integer is common in loops and avoids luaV_concat's general dispatch */
-	if (n == 2 && ttisshrstring(s2v(ra)) && ttisinteger(s2v(ra + 1))) {
-		TString *ts = tsvalue(s2v(ra));
-		size_t l1 = (size_t)ts->shrlen;
-		char buff[LUAI_MAXSHORTLEN + 24];
-		memcpy(buff, getshrstr(ts), l1);
-		size_t l2 = (size_t)wl_int2str(buff + l1, ivalue(s2v(ra + 1)));
-		size_t len = l1 + l2;
-		if (len <= LUAI_MAXSHORTLEN) {
-			ci->u.l.savedpc = savedpc;
-			L->top.p = ra + 2;
-			setsvalue2s(L, ra, luaS_newlstr(L, buff, len));
-			luaC_condGC(L, (void)0, (void)0);
-			return 1;
-		}
+	ci->u.l.savedpc = savedpc;
+	L->top.p = ra + n;
+	if (wl_join(L, n)) {
+		luaC_condGC(L, (void)0, (void)0);
+		return 1;
 	}
 	for (int32_t i = 0; i < n; i++) {
 		if (!ttisstring(s2v(ra + i)) && !ttisnumber(s2v(ra + i))) {
 			return 0;
 		}
 	}
-	ci->u.l.savedpc = savedpc;
-	L->top.p = ra + n;
 	luaV_concat(L, n);
 	luaC_condGC(L, (void)0, (void)0);
 	return 1;
 }
 
-/* ra := {} (OP_NEWTABLE), with its array and hash sizes */
-EXPORT(wl_b_newtable) void wl_b_newtable(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, uint32_t hash, uint32_t array) {
+/* ra := {} (OP_NEWTABLE), with its array and hash sizes; returns the table */
+EXPORT(wl_b_newtable) Table *wl_b_newtable(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, uint32_t hash, uint32_t array) {
 	ci->u.l.savedpc = savedpc;
 	L->top.p = ra + 1; /* correct top in case of emergency GC */
-	Table *t = luaH_new(L);
-	sethvalue2s(L, ra, t);
-	if (hash != 0 || array != 0) {
-		luaH_resize(L, t, array, hash);
-	}
+	Table *t = wl_newtable(L, ra, savedpc, array, hash);
 	luaC_condGC(L, (void)0, (void)0);
+	return t;
 }
 
 /* ra := closure of the function's nested prototype 'index' (OP_CLOSURE) */
@@ -396,23 +576,173 @@ EXPORT(wl_b_closure) void wl_b_closure(lua_State *L, CallInfo *ci, const Instruc
 	luaC_condGC(L, (void)0, (void)0);
 }
 
+/* luaD_precall for a C function, or -1 to take the general way: a full stack, a hook, or no frame to reuse */
+static int32_t callc(lua_State *L, StkId func, int nresults, lua_CFunction f) {
+	CallInfo *ci = L->ci->next;
+	if (ci == NULL || L->hookmask || L->stack_last.p - L->top.p <= LUA_MINSTACK) {
+		return -1;
+	}
+	ci->func.p = func;
+	ci->callstatus = (l_uint32)(nresults + 1) | CIST_C;
+	ci->top.p = L->top.p + LUA_MINSTACK;
+	L->ci = ci;
+	int n = f(L);
+	if (l_unlikely(L->status == LUA_YIELD)) {
+		return 0;
+	}
+	if ((ci->callstatus & (CIST_TBC | CIST_NRESULTS)) == 2 && n > 0 && !L->hookmask) {
+		/* luaD_poscall when the caller wants one result, as it mostly does */
+		func = ci->func.p; /* the stack may have moved */
+		setobjs2s(L, func, L->top.p - n);
+		L->top.p = func + 1;
+		L->ci = ci->previous;
+	} else {
+		luaD_poscall(L, ci, n);
+	}
+	return 1;
+}
+
 /*
-** Calls the C function at ra (OP_CALL), with b - 1 arguments (or up to the top when b is 0), leaving nresults results
-** (all when -1), or prepares the call of a Lua function, returning BASE_CALLED. Returns BASE_YIELDED when it yielded.
+** Calls the function at ra (OP_CALL), with b - 1 arguments (or up to the top when b is 0), leaving nresults results (all
+** when -1). Returns BASE_YIELDED when it yielded, or BASE_CALLED for the interpreter to run a Lua function, now L->ci.
 */
 EXPORT(wl_b_call) int32_t wl_b_call(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t b, int32_t nresults) {
 	if (b != 0) {
 		L->top.p = ra + b;
 	}
 	ci->u.l.savedpc = savedpc;
+	ptrdiff_t at = savestack(L, ra); /* the collector can move the stack */
+	const TValue *f = s2v(ra);
+	if (ttisLclosure(f)) {
+		CallInfo *called = enter(L, ra, nresults);
+		if (called != NULL) {
+			return runfunction(L, called);
+		}
+	} else if (ttislcf(f)) {
+		int results = nresults <= 1 ? callknown(L, fvalue(f), ra, cast_int(L->top.p - ra) - 1) : 0;
+		if (results != 0) {
+			if (results == 1 && nresults == 1) {
+				setnilvalue(s2v(restorestack(L, at)));
+			}
+			if (nresults < 0) {
+				L->top.p = restorestack(L, at) + results - 1;
+			}
+			return 1;
+		}
+	}
+	if (ttislcf(f) || ttisCclosure(f)) {
+		int32_t done = callc(L, ra, nresults, ttislcf(f) ? fvalue(f) : clCvalue(f)->f);
+		if (done >= 0) {
+			return done == 0 ? BASE_YIELDED : 1;
+		}
+	}
 	/* as OP_CALL does, kernels and __call included */
-	if (luaD_precall(L, ra, nresults) != NULL) {
-		return BASE_CALLED;
+	CallInfo *called = luaD_precall(L, ra, nresults);
+	if (called != NULL) {
+		return canrun(L) ? runfunction(L, called) : BASE_CALLED;
 	}
 	if (l_unlikely(L->status == LUA_YIELD)) {
 		return BASE_YIELDED;
 	}
 	return 1;
+}
+
+/* Tail calls the function at ra (OP_TAILCALL), returning what wl_b_call does, but BASE_RETURNED after a C function */
+EXPORT(wl_b_tailcall) int32_t wl_b_tailcall(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t b, int32_t nparams1, int32_t close) {
+	int delta = nparams1 ? ci->u.l.nextraargs + nparams1 : 0;
+	if (b != 0) {
+		L->top.p = ra + b;
+	} else {
+		b = cast_int(L->top.p - ra);
+	}
+	ci->u.l.savedpc = savedpc;
+	if (close) {
+		luaF_closeupval(L, ci->func.p + 1);
+	}
+	int n = luaD_pretailcall(L, ci, ra, b, delta);
+	if (n < 0) {
+		return L->status == LUA_YIELD ? BASE_YIELDED : BASE_CALLED;
+	}
+	ci->func.p -= delta;
+	luaD_poscall(L, ci, n);
+	return BASE_RETURNED;
+}
+
+/* Returns b - 1 values from ra, or up to the top when b is 0 (OP_RETURN) */
+EXPORT(wl_b_return) void wl_b_return(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t b, int32_t nparams1, int32_t close) {
+	int n = b != 0 ? b - 1 : cast_int(L->top.p - ra);
+	ci->u.l.savedpc = savedpc;
+	if (close) {
+		ptrdiff_t at = savestack(L, ra);
+		ci->u2.nres = n;
+		if (L->top.p < ci->top.p) {
+			L->top.p = ci->top.p;
+		}
+		luaF_close(L, ci->func.p + 1, CLOSEKTOP, 1);
+		ra = restorestack(L, at);
+	}
+	if (nparams1) {
+		ci->func.p -= ci->u.l.nextraargs + nparams1;
+	}
+	L->top.p = ra + n;
+	luaD_poscall(L, ci, n);
+}
+
+/* Closes upvalues and variables from ra up (OP_CLOSE) */
+EXPORT(wl_b_close) void wl_b_close(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra) {
+	savestate(L, ci, savedpc);
+	luaF_close(L, ra, LUA_OK, 1);
+}
+
+/* Sets up a vararg function's frame (OP_VARARGPREP) */
+EXPORT(wl_b_varargprep) void wl_b_varargprep(lua_State *L, CallInfo *ci, const Instruction *savedpc) {
+	ci->u.l.savedpc = savedpc;
+	luaT_adjustvarargs(L, ci, ci_func(ci)->p);
+}
+
+/* ra, ... := the extra arguments, n of them or all when -1 (OP_VARARG) */
+EXPORT(wl_b_vararg) void wl_b_vararg(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t n, int32_t vatab) {
+	savestate(L, ci, savedpc);
+	luaT_getvarargs(L, ci, ra, n, vatab);
+}
+
+/* The n values after ra (up to the top when 0) go in the table at ra, after its first 'last' items (OP_SETLIST) */
+EXPORT(wl_b_setlist) void wl_b_setlist(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, uint32_t n, uint32_t last) {
+	Table *h = hvalue(s2v(ra));
+	/* with values from a call or ..., whose number the array was made with a guess at */
+	int guessed = n == 0;
+	if (guessed) {
+		n = cast_uint(L->top.p - ra) - 1;
+	} else {
+		L->top.p = ci->top.p;
+	}
+	ci->u.l.savedpc = savedpc;
+	last += n;
+	if (last > h->asize || (guessed && last != h->asize)) {
+		luaH_resizearray(L, h, last);
+	}
+	for (; n > 0; n--) {
+		TValue *val = s2v(ra + n);
+		obj2arr(h, last - 1, val);
+		last--;
+		luaC_barrierback(L, obj2gco(h), val);
+	}
+}
+
+/* Prepares a generic for loop (OP_TFORPREP) */
+EXPORT(wl_b_tforprep) void wl_b_tforprep(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra) {
+	TValue closing;
+	setobj(L, &closing, s2v(ra + 3));
+	setobjs2s(L, ra + 3, ra + 2);
+	setobj2s(L, ra + 2, &closing);
+	savestate(L, ci, savedpc);
+	luaF_newtbcupval(L, ra + 2);
+}
+
+/* Marks the variable at ra to be closed (OP_TBC) */
+EXPORT(wl_b_tbc) void wl_b_tbc(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra) {
+	savestate(L, ci, savedpc);
+	luaF_newtbcupval(L, ra);
 }
 
 /* Prepares a numeric for loop (OP_FORPREP), returning whether to skip it */
@@ -421,15 +751,32 @@ EXPORT(wl_b_forprep) int32_t wl_b_forprep(lua_State *L, CallInfo *ci, const Inst
 	return wl_forprep(L, ra);
 }
 
-/* Steps a float for loop (OP_FORLOOP), returning whether to go round again */
-EXPORT(wl_b_floatforloop) int32_t wl_b_floatforloop(lua_State *L, StkId ra) {
-	return wl_floatforloop(L, ra);
+/* Steps a for loop whose type isn't known (OP_FORLOOP), returning whether to go round again */
+EXPORT(wl_b_forloop) int32_t wl_b_forloop(lua_State *L, StkId ra) {
+	if (!ttisinteger(s2v(ra + 1))) {
+		return wl_floatforloop(L, ra);
+	}
+	lua_Unsigned left = l_castS2U(ivalue(s2v(ra)));
+	if (left == 0) {
+		return 0;
+	}
+	chgivalue(s2v(ra), l_castU2S(left - 1));
+	chgivalue(s2v(ra + 2), intop(+, ivalue(s2v(ra + 2)), ivalue(s2v(ra + 1))));
+	return 1;
 }
 
-/* Steps pairs and ipairs loops over tables (OP_TFORCALL), as the lvm.c patch does in place of calling next or the ipairs iterator */
+/* Calls a generic for loop's iterator, as OP_TFORCALL does without the patch */
+static int32_t calliterator(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t c) {
+	setobjs2s(L, ra + 5, ra + 3);
+	setobjs2s(L, ra + 4, ra + 1);
+	setobjs2s(L, ra + 3, ra);
+	return wl_b_call(L, ci, savedpc, ra + 3, 3, c);
+}
+
+/* Steps a generic for loop (OP_TFORCALL), over tables as the lvm.c patch does in place of calling next or the ipairs iterator */
 EXPORT(wl_b_tforcall) int32_t wl_b_tforcall(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t c) {
 	if (!ttislcf(s2v(ra)) || !ttistable(s2v(ra + 1))) {
-		return 0;
+		return calliterator(L, ci, savedpc, ra, c);
 	}
 	lua_CFunction f = fvalue(s2v(ra));
 	Table *t = hvalue(s2v(ra + 1));
@@ -442,7 +789,7 @@ EXPORT(wl_b_tforcall) int32_t wl_b_tforcall(lua_State *L, CallInfo *ci, const In
 		} else if (fasttm(L, t->metatable, TM_INDEX) == NULL) {
 			setnilvalue(s2v(ra + 3));
 		} else {
-			return 0;
+			return calliterator(L, ci, savedpc, ra, c);
 		}
 	} else if (f == wl_next) {
 		ci->u.l.savedpc = savedpc; /* an invalid key raises an error */
@@ -450,7 +797,7 @@ EXPORT(wl_b_tforcall) int32_t wl_b_tforcall(lua_State *L, CallInfo *ci, const In
 			setnilvalue(s2v(ra + 3));
 		}
 	} else {
-		return 0;
+		return calliterator(L, ci, savedpc, ra, c);
 	}
 	for (int32_t k = 2; k < c; k++) {
 		setnilvalue(s2v(ra + 3 + k));

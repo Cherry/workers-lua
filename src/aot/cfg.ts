@@ -1,4 +1,4 @@
-// Basic blocks of a kernel's bytecode, and the structure (dominators, loops, merge points) the compiler needs to turn
+// Basic blocks of a function's bytecode, and the structure (dominators, loops, merge points) the compiler needs to turn
 // its jumps into WebAssembly's blocks, loops and branches.
 import {
 	OP,
@@ -15,11 +15,13 @@ export type Terminator =
 	/** a test instruction at pc: 'taken' when the test is what its k expects, as the following jump runs */
 	| { kind: 'test'; pc: number; taken: number; fall: number; }
 	| { kind: 'forprep'; pc: number; enter: number; skip: number; }
-	| { kind: 'forloop'; pc: number; again: number; exit: number; }
+	| { kind: 'forloop' | 'tforloop'; pc: number; again: number; exit: number; }
 	| { kind: 'return'; pc: number; };
 
 export interface Block {
 	id: number;
+	/** the pc it starts at */
+	start: number;
 	/** pcs of the block's instructions before its terminator; an arithmetic instruction stands for its MMBIN too */
 	body: number[];
 	term: Terminator;
@@ -27,7 +29,10 @@ export interface Block {
 
 function instructionLength(code: Uint32Array, pc: number): number {
 	const op = decode(code[pc] ?? 0).op;
-	if (isArithmetic(op) || op === OP.LOADKX) {
+	if (isArithmetic(op) || op === OP.LOADKX || op === OP.NEWTABLE) {
+		return 2;
+	}
+	if (op === OP.SETLIST && decode(code[pc] ?? 0).k) {
 		return 2;
 	}
 	return 1;
@@ -49,7 +54,10 @@ export function basicBlocks(code: Uint32Array): Block[] {
 		} else if (i.op === OP.FORPREP) {
 			leaders.add(next);
 			leaders.add(pc + i.bx + 2);
-		} else if (i.op === OP.FORLOOP) {
+		} else if (i.op === OP.TFORPREP) {
+			leaders.add(next);
+			leaders.add(pc + 1 + i.bx);
+		} else if (i.op === OP.FORLOOP || i.op === OP.TFORLOOP) {
 			leaders.add(next);
 			leaders.add(pc + 1 - i.bx);
 		} else if (ENDS.has(i.op)) {
@@ -71,31 +79,35 @@ export function basicBlocks(code: Uint32Array): Block[] {
 		for (let pc = start; pc < end; pc += instructionLength(code, pc)) {
 			const i = decode(code[pc] ?? 0);
 			if (i.op === OP.JMP) {
-				return { id, body, term: { kind: 'goto', to: target(pc + 1 + i.sj) } };
+				return { id, start, body, term: { kind: 'goto', to: target(pc + 1 + i.sj) } };
 			}
 			if (isTest(i.op)) {
-				return { id, body, term: { kind: 'test', pc, taken: target(pc + 1), fall: target(pc + 2) } };
+				return { id, start, body, term: { kind: 'test', pc, taken: target(pc + 1), fall: target(pc + 2) } };
+			}
+			if (i.op === OP.TFORPREP) {
+				body.push(pc);
+				return { id, start, body, term: { kind: 'goto', to: target(pc + 1 + i.bx) } };
 			}
 			if (i.op === OP.LFALSESKIP) {
 				body.push(pc);
-				return { id, body, term: { kind: 'goto', to: target(pc + 2) } };
+				return { id, start, body, term: { kind: 'goto', to: target(pc + 2) } };
 			}
 			if (i.op === OP.FORPREP) {
-				return { id, body, term: { kind: 'forprep', pc, enter: target(pc + 1), skip: target(pc + i.bx + 2) } };
+				return { id, start, body, term: { kind: 'forprep', pc, enter: target(pc + 1), skip: target(pc + i.bx + 2) } };
 			}
-			if (i.op === OP.FORLOOP) {
-				return { id, body, term: { kind: 'forloop', pc, again: target(pc + 1 - i.bx), exit: target(pc + 1) } };
+			if (i.op === OP.FORLOOP || i.op === OP.TFORLOOP) {
+				return { id, start, body, term: { kind: i.op === OP.FORLOOP ? 'forloop' : 'tforloop', pc, again: target(pc + 1 - i.bx), exit: target(pc + 1) } };
 			}
 			if (ENDS.has(i.op)) {
-				return { id, body, term: { kind: 'return', pc } };
+				return { id, start, body, term: { kind: 'return', pc } };
 			}
 			body.push(pc);
 		}
-		return { id, body, term: { kind: 'goto', to: target(end) } };
+		return { id, start, body, term: { kind: 'goto', to: target(end) } };
 	});
 }
 
-/** The shape of a reducible control-flow graph, from its entry block 0. */
+/** The shape of a reducible control-flow graph, from its entry block. */
 export interface Structure {
 	/** reachable blocks in reverse postorder */
 	order: number[];
@@ -109,7 +121,7 @@ export interface Structure {
 }
 
 /** Analyzes a graph given by each block's successors; undefined when it's irreducible. */
-export function structure(successors: Map<number, number[]>): Structure | undefined {
+export function structure(successors: Map<number, number[]>, entry = 0): Structure | undefined {
 	const order: number[] = [];
 	const seen = new Set<number>();
 	const visit = (block: number) => {
@@ -121,7 +133,7 @@ export function structure(successors: Map<number, number[]>): Structure | undefi
 		}
 		order.push(block);
 	};
-	visit(0);
+	visit(entry);
 	order.reverse();
 	const rpo = new Map(order.map((block, index) => [block, index]));
 
@@ -133,16 +145,16 @@ export function structure(successors: Map<number, number[]>): Structure | undefi
 	}
 
 	// Cooper, Harvey and Kennedy's iterative dominators
-	const idom = new Map<number, number>([[0, 0]]);
+	const idom = new Map<number, number>([[entry, entry]]);
 	const intersect = (first: number, second: number): number => {
 		let left = first;
 		let right = second;
 		while (left !== right) {
 			while ((rpo.get(left) ?? 0) > (rpo.get(right) ?? 0)) {
-				left = idom.get(left) ?? 0;
+				left = idom.get(left) ?? entry;
 			}
 			while ((rpo.get(right) ?? 0) > (rpo.get(left) ?? 0)) {
-				right = idom.get(right) ?? 0;
+				right = idom.get(right) ?? entry;
 			}
 		}
 		return left;
@@ -171,16 +183,16 @@ export function structure(successors: Map<number, number[]>): Structure | undefi
 			if (node === left) {
 				return true;
 			}
-			if (node === 0) {
+			if (node === entry) {
 				return false;
 			}
-			node = idom.get(node) ?? 0;
+			node = idom.get(node) ?? entry;
 		}
 	};
 
 	const children = new Map<number, number[]>(order.map(block => [block, []]));
 	for (const block of order.slice(1)) {
-		children.get(idom.get(block) ?? 0)?.push(block);
+		children.get(idom.get(block) ?? entry)?.push(block);
 	}
 	const loopHeaders = new Set<number>();
 	const forwardIn = new Map<number, number>();

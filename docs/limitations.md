@@ -61,6 +61,6 @@ Two cases keep the thread for the isolate's life instead:
 
 ## Speed
 
-Only numeric functions compile to full speed (see [How it works](how-it-works.md#compiling-ahead-of-time)). Loops over tables and strings compile to run their common cases, and everything else is interpreted.
+Only numeric functions compile to full speed (see [How it works](how-it-works.md#compiling-ahead-of-time)). Code that works on tables and strings compiles to run its common cases on the same Lua stack and tables as the interpreter.
 
 So code that works on tables, strings or closures is a few times slower than compiled Rust, C or JavaScript.
