@@ -111,6 +111,7 @@
 		"eslint-plugin-regexp": "3.3.3",
 		"eslint-plugin-unicorn": "80.0.0",
 		"globals": "17.15.0",
+		"hono": "5.0.3",
 		"luaparse": "0.3.1",
 		"miniflare": "5.20261208.1",
 		"semantic-release": "26.0.2",

@@ -1,0 +1,11 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "hono-mount-lua",
+	// the Hono app, which imports the build/worker.js that the build command makes from src/main.lua
+	"main": "src/index.ts",
+	"compatibility_date": "2026-12-01",
+	"build": {
+		"command": "npx workers-lua build",
+		"watch_dir": "src"
+	}
+}
