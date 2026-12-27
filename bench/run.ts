@@ -29,6 +29,8 @@ const ENDPOINTS: Endpoint[] = [
 // Times batches of sequential requests to the app after a warm-up; workerd's clock has 1 ms steps and moves only
 // across I/O, so only a batch's total is meaningful
 const ROUNDS = 6;
+// Ends slow batches early, as a second is already plenty of clock steps
+const BATCH_MS = 1000;
 const DRIVER = `
 export default {
 	async fetch(request, env) {
@@ -45,10 +47,14 @@ export default {
 			await call();
 		}
 		const start = performance.now();
-		for (let i = 0; i < requests; i++) {
+		let done = 0;
+		let elapsed = 0;
+		while (done < requests && elapsed < ${BATCH_MS}) {
 			await call();
+			done++;
+			elapsed = performance.now() - start;
 		}
-		return Response.json((performance.now() - start) / requests);
+		return Response.json(elapsed / done);
 	},
 };`;
 
