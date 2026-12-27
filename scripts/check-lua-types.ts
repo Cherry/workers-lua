@@ -11,13 +11,13 @@ import path from 'node:path';
 const root = path.resolve(import.meta.dirname, '..');
 const cacheDir = process.env.WORKERS_LUA_CACHE ?? path.join(root, '.cache');
 
-const VERSION = '3.19.2';
+const VERSION = '3.19.4';
 const ASSETS: Record<string, { name: string; sha256: string; }> = {
-	'linux-x64': { name: `lua-language-server-${VERSION}-linux-x64.tar.gz`, sha256: '93ad326b10f6c00911dd8c450fa098332dbd8f9f45d1052f5636a2d54479b947' },
-	'linux-arm64': { name: `lua-language-server-${VERSION}-linux-arm64.tar.gz`, sha256: '17b8e401a874440adeb649e5024c364f2bb9d15156c74a40e56d1ae9a1b2e4f2' },
-	'darwin-x64': { name: `lua-language-server-${VERSION}-darwin-x64.tar.gz`, sha256: '6f2174ece5ec63bcd9d5b22b2c902445c1cd9045fafe48c62602448ebf4c09cc' },
-	'darwin-arm64': { name: `lua-language-server-${VERSION}-darwin-arm64.tar.gz`, sha256: '79149584320a23bd5fcd5bc31f47a1975acd8a4560a0e89036bb1016fa61687f' },
-	'win32-x64': { name: `lua-language-server-${VERSION}-win32-x64.zip`, sha256: '4a3dc851b3b31e7b75a23f645d1ba4a2137579a55f5fa4edbb17a3e2a6254044' },
+	'linux-x64': { name: `lua-language-server-${VERSION}-linux-x64.tar.gz`, sha256: 'a43117ea088ff99c5b312e57c2d491d5fe4d31c9014550778d95aee1e356a558' },
+	'linux-arm64': { name: `lua-language-server-${VERSION}-linux-arm64.tar.gz`, sha256: 'daf2d6378fb77f33276918503e2bef365c68f5b53961e0a6a66ae22657340e6d' },
+	'darwin-x64': { name: `lua-language-server-${VERSION}-darwin-x64.tar.gz`, sha256: '3072a274b6b912a3b5c683d908f54d25be24b09df89a2f4eef39376766087bd4' },
+	'darwin-arm64': { name: `lua-language-server-${VERSION}-darwin-arm64.tar.gz`, sha256: '989887857042ee424e0685f2c75cf0081e4e939a56ffcbac4b4a393988066993' },
+	'win32-x64': { name: `lua-language-server-${VERSION}-win32-x64.zip`, sha256: '2e4c5e5bf7c0efc88af194c16e5defe2bda684ed9c26bdcdfeb8408ca889e95c' },
 };
 
 // Downloads and extracts LuaLS into .cache once: the directory only exists after a complete extraction

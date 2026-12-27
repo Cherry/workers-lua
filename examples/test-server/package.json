@@ -9,10 +9,10 @@
 		"test": "node --run build && vitest run"
 	},
 	"devDependencies": {
-		"@cloudflare/test-server": "0.1.8",
-		"cf": "1.1.0",
+		"@cloudflare/test-server": "0.3.0",
+		"cf": "1.2.0",
 		"vitest": "5.1.2",
 		"workers-lua": "file:../..",
-		"wrangler": "4.173.1"
+		"wrangler": "4.176.0"
 	}
 }
