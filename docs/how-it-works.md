@@ -37,7 +37,7 @@ Other requests run while one waits, as in a JavaScript Worker. No JSPI or Asynci
 
 Every module is compiled to bytecode in the same VM the Worker runs, so a syntax error fails the build. Your modules keep their line information for error messages.
 
-The build then loads your main module to find what it exports, and writes `build/worker.js` with a JavaScript export for each handler, class and RPC method (see [Exports](handlers.md#exports)).
+The build then loads your main module to find what it exports, and writes `build/worker.js` with a JavaScript export for each handler, class and RPC method (see [Exports](handlers.md#exports)). `build/worker.d.ts` holds their types, for [importing it from TypeScript](handlers.md#using-it-from-javascript).
 
 If your sources require [npm packages](js-values.md#npm-packages), it also writes `build/packages.js`, which imports each one for wrangler to bundle.
 

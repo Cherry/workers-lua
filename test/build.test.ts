@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import ts from 'typescript';
 import {
 	afterEach,
 	describe,
@@ -149,6 +150,30 @@ describe('build', () => {
 		const output = fs.readFileSync(result.outFile, 'utf8');
 		expect(output).toContain('export default worker.defaultEntrypoint(workers.WorkerEntrypoint, ["ping"]);');
 		expect(output).toContain('export const Counter = worker.durableObject("Counter", workers.DurableObject, ["fetch","increment"]);');
+	});
+
+	it('types what it exports, for TypeScript that imports worker.js', async () => {
+		const root = project({
+			'src/main.lua': 'return { ping = function() end, Counter = require("worker").DurableObject() }',
+			'src/index.ts': [
+				'import Api, { Counter } from "../build/worker.js";',
+				'export { Counter } from "../build/worker.js";',
+				'export default class extends Api {}',
+				'export type Counters = Record<string, Counter>;',
+				'export { Missing } from "../build/worker.js";',
+			].join('\n'),
+		});
+		await build({ root });
+		const program = ts.createProgram([path.join(root, 'src', 'index.ts')], {
+			strict: true,
+			noEmit: true,
+			target: ts.ScriptTarget.ES2024,
+			module: ts.ModuleKind.ESNext,
+			moduleResolution: ts.ModuleResolutionKind.Bundler,
+			types: [],
+		});
+		const messages = ts.getPreEmitDiagnostics(program).map(({ messageText }) => ts.flattenDiagnosticMessageText(messageText, '\n'));
+		expect(messages).toEqual([expect.stringContaining('has no exported member \'Missing\'')]);
 	});
 
 	it('fails when Lua and the config disagree on a class\'s kind', async () => {

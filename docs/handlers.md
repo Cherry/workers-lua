@@ -98,6 +98,30 @@ return { fetch = router.fetch, Counter = Counter, Greeter = Greeter, Flow = Flow
 
 A `WorkerEntrypoint` or Workflow instance lasts for one call. A Durable Object's instance lasts as long as the object does.
 
+## Using it from JavaScript
+
+`build/worker.js` is an ordinary module, so a JavaScript or TypeScript Worker can import it and pass some of its requests to Lua. This [Hono](https://hono.dev) app has Lua answer everything under `/lua`:
+
+```ts
+import { Hono } from 'hono';
+import { mount } from 'hono/mount';
+
+import luaApp from '../build/worker.js';
+
+const app = new Hono();
+
+app.all('/lua/*', mount(luaApp.fetch));
+
+export default app;
+```
+
+Point `main` in your wrangler config at that file, and leave the `build` command as it is. The build also writes `build/worker.d.ts`, so TypeScript knows the import's types.
+
+- If the main table has RPC methods, the default export is a class and has no `luaApp.fetch`. Put the methods on a `worker.WorkerEntrypoint()` class instead.
+- Export the Lua Worker's classes again from your entry, with `export { Counter } from '../build/worker.js'` for example.
+
+The [hono-mount example](../examples/hono-mount) is the whole Worker. You can also [write the Hono app in Lua](../examples/hono).
+
 ## When the build can't load your main module
 
 The build loads your main module in Node, so a top level that needs a binding (for example) will fail there. When that happens the build warns you and exports only the classes your wrangler config names, without RPC methods. Durable Objects still get their event methods: `fetch`, `alarm`, `webSocketMessage`, `webSocketClose` and `webSocketError`.

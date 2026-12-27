@@ -119,6 +119,8 @@ A few things to know:
 - A package that needs Node's modules needs the `nodejs_compat` compatibility flag, as it would in a JavaScript Worker.
 - Your editor knows nothing about a package's types.
 
+The [hono example](../examples/hono) is an app built on a package, creating it in the first request.
+
 A class is made with `js.new`, and a method that returns a promise returns its value:
 
 ```lua
