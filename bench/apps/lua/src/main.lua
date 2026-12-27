@@ -1,4 +1,4 @@
--- The benchmark app: the same endpoints as the js, rust and cgull apps
+-- The benchmark app: the same endpoints as the js, rust, cgull and go apps
 local worker = require('worker')
 local Router = require('worker.router')
 

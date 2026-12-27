@@ -27,26 +27,26 @@ local FEATURES = [[
 
 -- Mean time per request in workerd, from docs/performance.md
 local BENCHMARKS = {
-	{ 'GET / text', '178 µs', '198 µs', '212 µs', '152 µs' },
-	{ 'POST /echo', '246 µs', '275 µs', '274 µs', '209 µs' },
-	{ 'GET /kv', '972 µs', '944 µs', '1062 µs', '890 µs' },
-	{ '/fib/25', '475 µs', '460 µs', '525 µs', '945 µs' },
-	{ 'upload, gzip', '157 KiB', '78 KiB', '33 KiB', '1 KiB' },
+	{ 'GET / text', '169 µs', '194 µs', '205 µs', '1239 µs', '147 µs' },
+	{ 'POST /echo', '233 µs', '266 µs', '270 µs', '1531 µs', '197 µs' },
+	{ 'GET /kv', '832 µs', '869 µs', '878 µs', '2004 µs', '782 µs' },
+	{ '/fib/25', '440 µs', '440 µs', '440 µs', '1615 µs', '845 µs' },
+	{ 'upload, gzip', '162 KiB', '78 KiB', '32 KiB', '574 KiB', '1 KiB' },
 }
 
 local function benchmarks()
 	local rows = {}
 	for _, row in ipairs(BENCHMARKS) do
-		rows[#rows + 1] = ('<tr><td><code>%s</code></td><td class="lua">%s</td><td>%s</td><td>%s</td><td>%s</td></tr>'):format(
+		rows[#rows + 1] = ('<tr><td><code>%s</code></td><td class="lua">%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>'):format(
 			table.unpack(row)
 		)
 	end
 	return table.concat({
 		'<section class="benchmarks wrap"><div class="intro">',
-		'<h2>Faster than Rust and C on typical requests</h2>',
-		'<p>One small Worker written in Lua, Rust, C and JavaScript, run in workerd. Times are the mean per request.</p>',
+		'<h2>Faster than Rust, C and Go on typical requests</h2>',
+		'<p>One small Worker written in Lua, Rust, C, Go (with TinyGo) and JavaScript, run in workerd. Times are the mean per request.</p>',
 		'<a href="/docs/performance">The benchmarks in full</a></div>',
-		'<div class="table"><table><thead><tr><th></th><th class="lua">Lua</th><th>Rust</th><th>cgull</th><th>JS</th></tr></thead><tbody>',
+		'<div class="table"><table><thead><tr><th></th><th class="lua">Lua</th><th>Rust</th><th>cgull</th><th>TinyGo</th><th>JS</th></tr></thead><tbody>',
 		table.concat(rows),
 		'</tbody></table></div></section>',
 	})

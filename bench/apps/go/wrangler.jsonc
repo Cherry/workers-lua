@@ -1,0 +1,10 @@
+{
+	"$schema": "../../../node_modules/wrangler/config-schema.json",
+	"name": "bench-go",
+	"main": "build/go/worker.mjs",
+	"compatibility_date": "2026-12-01",
+	"kv_namespaces": [{ "binding": "KV", "id": "bench" }],
+	"build": {
+		"command": "node build.mjs go"
+	}
+}

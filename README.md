@@ -64,11 +64,12 @@ The docs are at [workers-lua.jross.dev](https://workers-lua.jross.dev/docs), bui
 
 ## Performance
 
-Benchmarked in workerd against the same Worker in Rust ([workers-rs](https://github.com/cloudflare/workers-rs)), C ([cgull](https://github.com/matthewp/cgull)) and JavaScript:
+Benchmarked in workerd against the same Worker in Rust ([workers-rs](https://github.com/cloudflare/workers-rs)), C ([cgull](https://github.com/matthewp/cgull)), Go ([workers-go](https://github.com/syumai/workers-go)) and JavaScript:
 
-- Typical requests (routing, JSON and bodies) run faster in Lua than in Rust or C, and about 10 to 20% slower than in JavaScript. KV reads are about level with Rust.
+- Typical requests (routing, JSON and bodies) run faster in Lua than in Rust or C, and about 15 to 20% slower than in JavaScript. KV reads are closer, with Lua just ahead of Rust and C.
+- The same requests take about 7 times as long in Go built with TinyGo, and over 20 times with standard Go, as workers-go starts a new Go runtime for each request.
 - Numeric functions compile ahead of time to WebAssembly and run as fast as Rust.
-- The upload is the largest of the four, at 163 KiB gzipped.
+- The upload is 162 KiB gzipped: about twice Rust's, and under a third of TinyGo's.
 
 [Performance](https://workers-lua.jross.dev/docs/performance) has the numbers.
 
