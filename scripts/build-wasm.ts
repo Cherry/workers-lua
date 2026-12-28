@@ -52,6 +52,7 @@ const HOT = new Set([
 	'format.c',
 	'lapi.c',
 	'lauxlib.c',
+	'lcorolib.c',
 	'ldo.c',
 	'lfunc.c',
 	'lgc.c',
@@ -129,7 +130,7 @@ const PATCHES: Patch[] = [
 	},
 	{
 		file: 'lstrlib.c',
-		why: 'matches characters with bitmaps and repeats an item in a loop of its own (csrc/pattern.h), and starts matching only where a pattern\'s first item can',
+		why: 'scans classes and greedy captures directly (csrc/pattern.h) and substitutes bytes from plain tables (csrc/substitute.h)',
 		replacements: [
 			[
 				'  int level;  /* total number of captures (finished or unfinished) */\n',
@@ -149,6 +150,15 @@ const PATCHES: Patch[] = [
 			['              s = max_expand(ms, s, p, ep);\n', '              s = wl_expand(ms, s, p, ep, 0);\n'],
 			['    do {\n      const char *res;\n      reprepstate(&ms);\n', '    do {\n      const char *res;\n      if (!anchor)\n        s1 = wl_skip(&ms, s1, p);\n      reprepstate(&ms);\n'],
 			['    const char *e;\n    reprepstate(&gm->ms);\n', '    const char *e;\n    src = wl_skip(&gm->ms, src, gm->p);\n    reprepstate(&gm->ms);\n'],
+			[
+				'    if ((e = match(&gm->ms, src, gm->p)) != NULL && e != gm->lastmatch) {',
+				'    e = wl_captures(&gm->ms, src, gm->p);\n    if (e == NULL) e = match(&gm->ms, src, gm->p);\n    if (e != NULL && e != gm->lastmatch) {',
+			],
+			['static int str_gsub (lua_State *L) {', '#include "substitute.h"\n\nstatic int str_gsub (lua_State *L) {'],
+			[
+				'  prepstate(&ms, L, src, srcl, p, lp);\n  while (n < max_s) {',
+				'  prepstate(&ms, L, src, srcl, p, lp);\n  if (!anchor && tr == LUA_TTABLE && max_s > 0 && wl_substitute(&ms, p, max_s))\n    return 2;\n  while (n < max_s) {',
+			],
 			[
 				'    const char *e;\n    reprepstate(&ms);  /* (re)prepare state for new match */\n',
 				'    const char *e;\n    const char *from = anchor ? src : wl_skip(&ms, src, p);\n    if (from != src) {\n      luaL_addlstring(&b, src, ct_diff2sz(from - src));\n      src = from;\n    }\n    reprepstate(&ms);  /* (re)prepare state for new match */\n',

@@ -1480,6 +1480,22 @@ class FunctionCompiler {
 
 	// ---- numeric for loops
 
+	// A loop whose only instruction assigns a constant or the index to each element can fill the whole range at once.
+	#fillArray(pc: number, base: number): void {
+		const store = decode(this.#code[pc + 1] ?? 0);
+		if (decode(this.#code[pc] ?? 0).bx !== 1 || store.op !== OP.SETTABLE || store.b !== base + 2
+			|| (!store.k && store.c !== base + 2) || this.#known(store.a).mask !== TABLE) {
+			return;
+		}
+		this.#get(STATE).#pushPointer({ register: store.a }).#pushBits({ register: base + 1 });
+		if (store.k) {
+			this.#address(this.#constant(store.c));
+		} else {
+			this.#i32(0);
+		}
+		this.#call('fill').#op(WASM.i32Eqz, WASM.i32And);
+	}
+
 	#forPrep(pc: number, enter: number, skip: number): Exit {
 		const { a } = decode(this.#code[pc] ?? 0);
 		const [init, limit, step] = [{ register: a }, { register: a + 1 }, { register: a + 2 }];
@@ -1489,6 +1505,9 @@ class FunctionCompiler {
 			this.#cache(a);
 			this.#cache(a + 1);
 			this.#pushBits(init).#pushBits(limit).#op(by > 0n ? WASM.i64GtS : WASM.i64LtS, WASM.i32Eqz);
+			if (by === 1n && this.#known(a).constant === 1n) {
+				this.#fillArray(pc, a);
+			}
 			const entered = this.#edge(enter, () => {
 				// R[A] := the iterations left, R[A+1] := the step, R[A+2] := the control variable
 				const [low, high] = by > 0n ? [init, limit] : [limit, init];
@@ -1650,8 +1669,9 @@ class FunctionCompiler {
 				return true;
 			}
 			case OP.NEWTABLE: {
+				const size = vb === 0 && vc === 0 ? this.#arraySize(pc + 2, i.a) : 0;
 				this.#helper(pc + 2).#address(ra).#i32(vb > 0 ? 2 ** (vb - 1) : 0)
-					.#i32(this.#endsWithCall(pc + 2, i.a) ? vc + 1 : vc)
+					.#i32(size || (this.#endsWithCall(pc + 2, i.a) ? vc + 1 : vc))
 					.#call('newtable');
 				// before the state below, as the collector clears the registers past this one
 				this.#forgetFrom(i.a);
@@ -1729,7 +1749,14 @@ class FunctionCompiler {
 				return true;
 			}
 			case OP.CALL: {
-				if (i.b === 0) {
+				if (i.b === 3 && i.c === 2 && this.#byteCall(pc, i.a)) {
+					this.#get(STATE).#address(ra).#call('byte')
+						.#set(AUX);
+					this.#get(AUX).#i32(0).#op(WASM.i32LtS)
+						.#bailIf(pc);
+					this.#forgetFrom(i.a);
+					this.#setNumber(i.a, INT, () => this.#get(AUX).#op(WASM.i64ExtendI32U));
+				} else if (i.b === 0) {
 					this.#helper(next).#address(ra).#i32(i.b)
 						.#i32(i.c - 1)
 						.#call('call');
@@ -1799,6 +1826,18 @@ class FunctionCompiler {
 		}
 		// what's left is rare: the interpreter's
 		this.#bail(pc);
+		return false;
+	}
+
+	// The name is just a hint. The helper checks the actual function before reading a byte.
+	#byteCall(pc: number, register: number): boolean {
+		for (let at = pc - 1; at >= Math.max(0, pc - 3); at--) {
+			const { op, a, c } = decode(this.#code[at] ?? 0);
+			if (a === register) {
+				const key = this.proto.constants[c];
+				return (op === OP.GETFIELD || op === OP.SELF) && key?.type === 'string' && key.value === 'byte';
+			}
+		}
 		return false;
 	}
 
@@ -2046,6 +2085,47 @@ class FunctionCompiler {
 		}
 		this.#indexFrom(key);
 		this.#setIndex(pc, table, value, slow);
+	}
+
+	// Reserve an empty array when a fixed loop immediately fills it, either by index or by appending.
+	#arraySize(pc: number, register: number): number {
+		const [start, limit, step, loop] = [0, 1, 2, 3].map(offset => decode(this.#code[pc + offset] ?? 0));
+		if (start?.op !== OP.LOADI || limit?.op !== OP.LOADI || step?.op !== OP.LOADI || loop?.op !== OP.FORPREP
+			|| start.a !== loop.a || limit.a !== loop.a + 1 || step.a !== loop.a + 2 || step.sbx !== 1
+			|| loop.a !== register + 1 || this.#captured.has(register)) {
+			return 0;
+		}
+		const count = limit.sbx - start.sbx + 1;
+		if (count < 1 || count > 65536 || loop.bx > 32) {
+			return 0;
+		}
+		const end = pc + 3 + loop.bx;
+		const store = decode(this.#code[end] ?? 0);
+		if (store.op !== OP.SETTABLE || store.a !== register) {
+			return 0;
+		}
+		const length = decode(this.#code[pc + 4] ?? 0);
+		const add = decode(this.#code[pc + 5] ?? 0);
+		const append = length.op === OP.LEN && length.b === register && add.op === OP.ADDI
+			&& add.b === length.a && add.sc === 1 && store.b === add.a;
+		if (!append && (start.sbx !== 1 || store.b !== step.a)) {
+			return 0;
+		}
+		// A nil value might leave the table sparse, so only reserve for constants, the index or a concatenation.
+		const last = decode(this.#code[end - 1] ?? 0);
+		const dense = store.k ? this.proto.constants[store.c]?.type !== 'nil'
+			: store.c === step.a || (last.op === OP.CONCAT && last.a === store.c);
+		if (!dense) {
+			return 0;
+		}
+		const allowed: Set<number> = new Set([OP.MOVE, OP.LOADK, OP.LOADI, OP.CONCAT]);
+		for (let at = pc + (append ? 7 : 4); at < end; at++) {
+			const { op, a } = decode(this.#code[at] ?? 0);
+			if (a <= store.b || !allowed.has(op)) {
+				return 0;
+			}
+		}
+		return count;
 	}
 
 	// Whether the constructor that made the table in a register, going on from pc, ends with a call or ..., as in {f()}. One

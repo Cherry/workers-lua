@@ -182,6 +182,44 @@ static int singlematch(MatchState *ms, const char *s, const char *p, const char 
 	}
 }
 
+/*
+** Try the greedy path of a sequence of captures of repeated items, with literal separators. On any failure gmatch
+** retries at the same position with the full matcher, which can backtrack, take other captures or diagnose errors.
+*/
+static const char *wl_captures(MatchState *ms, const char *s, const char *p) {
+	int level = 0;
+	while (p < ms->p_end && *p == '(' && level < LUA_MAXCAPTURES) {
+		p++;
+		if (p == ms->p_end || *p == '(' || *p == ')' || (*p == L_ESC && (p[1] == 'b' || p[1] == 'f' || isdigit(cast_uchar(p[1]))))) {
+			return NULL;
+		}
+		const char *ep = classend(ms, p);
+		if (*ep != '+' || ep[1] != ')') {
+			return NULL;
+		}
+		const char *end = wl_scan(ms, s, p, ep, 0);
+		if (s == end) {
+			return NULL;
+		}
+		ms->capture[level].init = s;
+		ms->capture[level++].len = end - s;
+		s = end;
+		p = ep + 2;
+		if (p == ms->p_end) {
+			ms->level = level;
+			return s;
+		}
+		if (*p != '(') {
+			if (s == ms->src_end || *s != *p || *p == ')' || *p == '[' || *p == L_ESC) {
+				return NULL;
+			}
+			p++;
+			s++;
+		}
+	}
+	return NULL;
+}
+
 /* Matches the item at p as often as it can, but at least 'least' times, and then the rest of the pattern after ep */
 static const char *wl_expand(MatchState *ms, const char *s, const char *p, const char *ep, int least) {
 	const char *end = wl_scan(ms, s, p, ep, 0);

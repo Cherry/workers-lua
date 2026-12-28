@@ -244,6 +244,54 @@ describe('patterns', () => {
 			end`)).toBe(expected.join('\n'));
 	});
 
+	it('substitutes binary sets, counting false and missing entries towards the limit', async () => {
+		expect(await lines(String.raw`
+			local map = { a = '', b = false, c = 'C', d = 'D', ['\0'] = 'nul', ['\255'] = 'ff' }
+			add(('abcxdabc'):gsub('[a-dx]', map, 4))
+			add(('abcxdabc'):gsub('[a-dx]', map, 0))
+			add(('\0\255a'):gsub('[^a]', map))
+			add(('aaa'):gsub('[a]', map))
+			add(('abc'):gsub('[b]', map))
+			add(('ab'):rep(1000):gsub('[ab]', { a = ('x'):rep(80), b = '' }) == ('x'):rep(80000))
+			add(('aba'):gsub('^[ab]', map))
+			add(('aba'):gsub('[ab]+', { aba = 'word' }))
+			add(('aba'):gsub('[ab]', { a = 12 }))
+			add(('aba'):gsub('[ab]', setmetatable({}, { __index = function(_, key) return key:upper() end })))
+			add(pcall(string.gsub, 'ab', '[ab]', { b = true }))`)).toBe([
+			'bCxdabc 4',
+			'abcxdabc 0',
+			'nulffa 2',
+			' 3',
+			'abc 1',
+			'true',
+			'ba 1',
+			'word 1',
+			'12b12 3',
+			'ABA 3',
+			'false invalid replacement value (a boolean)',
+		].join('\n'));
+	});
+
+	it('iterates greedy captures with separators, backtracking and nested captures', async () => {
+		expect(await lines(String.raw`
+			for a, b, c in ('a=1:x b=02:y'):gmatch('(%a+)=(%d+):([^ ]+)') do add(a, b, c) end
+			for a, b in ('aaa aaaa'):gmatch('(a+)(a+)') do add(a, b) end
+			for a, b in ('red=42;blue=33'):gmatch('((%a+)=%d+)') do add(a, b) end
+			for a, b in ('aa\0bb'):gmatch('(%a+)%z(%a+)') do add(a, b) end
+			for a, b in ('aaa=7'):gmatch('(%a+)=(%d+)$') do add(a, b) end
+			add(pcall(string.gmatch('a=', '(%a+)=([x')))`)).toBe([
+			'a 1 x',
+			'b 02 y',
+			'aa a',
+			'aaa a',
+			'red=42 red',
+			'blue=33 blue',
+			'aa bb',
+			'aaa 7',
+			'false malformed pattern (missing \']\')',
+		].join('\n'));
+	});
+
 	it('read sets, and repeat and skip to items, as stock Lua does', async () => {
 		expect(await lines(`
 			add(('a-]^%z'):gsub('[]%-]', '.'), ('a^b'):find('[b^]'), ('x-y'):match('[a-]'), ('m]'):match('[^]]'))
