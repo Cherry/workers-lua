@@ -385,6 +385,18 @@ static int callknown(lua_State *L, lua_CFunction f, StkId ra, int n) {
 	return 2;
 }
 
+/* A single byte for compiled string.byte(s, i), or -1 for the interpreter to run the call. */
+EXPORT(wl_b_byte) int32_t wl_b_byte(lua_State *L, StkId ra) {
+	const TValue *s = s2v(ra + 1);
+	const TValue *index = s2v(ra + 2);
+	if (!ttislcf(s2v(ra)) || fvalue(s2v(ra)) != wl_byte || L->hookmask || !ttisstring(s) || !ttisinteger(index)) {
+		return -1;
+	}
+	TString *text = tsvalue(s);
+	lua_Unsigned at = l_castS2U(ivalue(index)) - 1;
+	return at < tsslen(text) ? cast_uchar(getstr(text)[at]) : -1;
+}
+
 /* Attaches the compiled function at table index 'fn' to a prototype, as wl_aot_attach does kernels */
 EXPORT(wl_base_attach) int32_t wl_base_attach(const char *name, size_t namelen, const int32_t *path, int32_t depth, int32_t fn) {
 	lua_State *L = wl_main_state();
@@ -743,6 +755,28 @@ EXPORT(wl_b_tforprep) void wl_b_tforprep(lua_State *L, CallInfo *ci, const Instr
 EXPORT(wl_b_tbc) void wl_b_tbc(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra) {
 	savestate(L, ci, savedpc);
 	luaF_newtbcupval(L, ra);
+}
+
+/* A dense fill from 1 to n, with a constant or (when value is NULL) the index. */
+EXPORT(wl_b_fill) int32_t wl_b_fill(lua_State *L, Table *t, lua_Integer n, const TValue *value) {
+	if (n < 1 || n > t->asize || t->metatable != NULL) {
+		return 0;
+	}
+	if (value == NULL) {
+		for (unsigned i = 0; i < (unsigned)n; i++) {
+			getArrVal(t, i)->i = i + 1;
+		}
+		memset(getArrTag(t, 0), LUA_VNUMINT, (size_t)n);
+	} else {
+		if (!ttisboolean(value) && !ttisnil(value)) {
+			for (unsigned i = 0; i < (unsigned)n; i++) {
+				*getArrVal(t, i) = valraw(value);
+			}
+		}
+		memset(getArrTag(t, 0), rawtt(value), (size_t)n);
+		luaC_barrierback(L, obj2gco(t), value);
+	}
+	return 1;
 }
 
 /* Prepares a numeric for loop (OP_FORPREP), returning whether to skip it */

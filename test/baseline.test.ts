@@ -70,6 +70,55 @@ describe('compiled functions', () => {
 		expect(compiled.vm.compiledRuns()).toBeGreaterThan(1000);
 	}, 60000);
 
+	it('reads individual bytes, including replaced functions and out-of-range indices', async () => {
+		const root = project(`
+			local function read(s, i)
+				local b = string.byte(s, i)
+				return b or 'none'
+			end
+			return { run = function()
+				local s = string.char(0, 127, 255)
+				local out = {}
+				for i = -4, 4 do out[#out + 1] = read(s, i) end
+				out[#out + 1] = read(s:rep(200), 600)
+				out[#out + 1] = read(s, '2')
+				local saved = string.byte
+				string.byte = function(_, i) return i + 10 end
+				out[#out + 1] = read(s, 1)
+				string.byte = saved
+				return table.concat(out, ',')
+			end }
+		`);
+		const result = await build({ root, snapshot: false });
+		expect(load(bytecode(result), result).main.run?.()).toBe('none,0,127,255,none,0,127,255,none,255,127,11');
+	});
+
+	it('fills dense arrays while respecting bounds, sparse keys, and __newindex', async () => {
+		const root = project(`
+			return { run = function()
+				local t = {}
+				for i = 1, 1000 do t[i] = i end
+				local last = t[1000]
+				for i = 1, 999 do t[i] = 'a' end
+				local first = t[1]
+				for i = 1, 998 do t[i] = false end
+				for i = 1, 500 do t[i] = nil end
+				local writes = 0
+				setmetatable(t, { __newindex = function() writes = writes + 1 end })
+				for i = 1, 1002 do t[i] = true end
+				local parts = {}
+				for i = -2, 2 do parts[#parts + 1] = 'x' .. i end
+				local sparse = {}
+				for i = 1, 5, 2 do sparse[i] = i end
+				return table.concat({ last, first, writes, tostring(t[1]), tostring(t[501]),
+					table.concat(parts, ','), tostring(sparse[2]), sparse[5] }, ' ')
+			end }
+		`);
+		const result = await build({ root, snapshot: false });
+		const modules = bytecode(result);
+		expect(load(modules, result).main.run?.()).toBe('1000 a 502 nil true x-2,x-1,x0,x1,x2 nil 5');
+	}, 30000);
+
 	it('run in a Worker started from a snapshot, through requests that await', async () => {
 		const root = project(`
 			local worker = require('worker')
