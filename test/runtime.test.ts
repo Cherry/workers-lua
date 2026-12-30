@@ -411,9 +411,20 @@ describe('the router', () => {
 		expect(head.status).toBe(200);
 		const wrongMethod = await fetch('/users', { method: 'GET' });
 		expect(wrongMethod.status).toBe(405);
+		expect(wrongMethod.headers.get('allow')).toBe('POST');
 		const missing = await fetch('/elsewhere');
 		expect(missing.status).toBe(404);
 	});
+
+	it('names the methods a path does answer in a 405, once each', async () => {
+		const worker = luaWorker(`local Router = require('worker.router')
+			local function answer() return 'ok' end
+			return Router.new():get('/items/:id', answer):put('/items/:id', answer):get('/items/*', answer):delete('/other', answer)`);
+		const response = await worker.handlers.fetch(new Request('http://localhost/items/1', { method: 'POST' }), {}, {});
+		expect(response.status).toBe(405);
+		expect(response.headers.get('allow')).toBe('GET, HEAD, PUT');
+	});
+
 	it('takes the first route added that matches, whether or not it has parameters', async () => {
 		const ordered = luaWorker(`local Router = require('worker.router')
 			local Response = require('worker').Response

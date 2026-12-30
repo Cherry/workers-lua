@@ -1,5 +1,6 @@
 // Builds wasm/lua.wasm: the Lua VM and the JavaScript bridge (csrc/), compiled with wasi-sdk. Lua and wasi-sdk are
-// downloaded once into .cache (or $WORKERS_LUA_CACHE) and checked against pinned SHA-256 digests.
+// downloaded once into .cache (or $WORKERS_LUA_CACHE) and checked against pinned SHA-256 digests. With --reference it
+// builds what the tests compare that with instead: Lua as it's released, and its own test suite.
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -11,6 +12,7 @@ const cacheDir = process.env.WORKERS_LUA_CACHE ?? path.join(root, '.cache');
 // --opt, --cold-opt and --out are for comparing builds; --names keeps function names, for size profiles
 const { values: flags } = parseArgs({
 	options: {
+		'reference': { type: 'boolean', default: false },
 		'debug': { type: 'boolean', default: false },
 		'names': { type: 'boolean', default: false },
 		'opt': { type: 'string', default: 'O2' },
@@ -24,6 +26,10 @@ const LUA = {
 	version: '5.5.1',
 	url: 'https://www.lua.org/ftp/lua-5.5.1.tar.gz',
 	sha256: '1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce',
+};
+const LUA_TESTS = {
+	url: 'https://www.lua.org/tests/lua-5.5.1-tests.tar.gz',
+	sha256: 'da07b543872dc0bb2ff12aabd0c248578d78df3eb6b67efdc537a46d455c7f31',
 };
 
 const WASI_SDK_VERSION = '35';
@@ -76,6 +82,8 @@ const run = promisify(execFile);
 interface Patch {
 	file: string;
 	why: string;
+	// for a bug in Lua itself, which the reference build has fixed too
+	fixes?: boolean;
 	replacements: [from: string, to: string][];
 }
 
@@ -126,6 +134,14 @@ const PATCHES: Patch[] = [
 			['static int str_byte (lua_State *L) {', '#define str_byte wl_byte\nint wl_byte (lua_State *L) {'],
 			['static int str_sub (lua_State *L) {', '#define str_sub wl_sub\nint wl_sub (lua_State *L) {'],
 			['int strip = lua_toboolean(L, 2);', 'int strip = (lua_isinteger(L, 2) && lua_tointeger(L, 2) == 2) ? 2 : lua_toboolean(L, 2);'],
+		],
+	},
+	{
+		file: 'lstrlib.c',
+		why: 'takes a string position past 2^32 as past the string\'s end, where a 32-bit size_t wraps it round to one inside the string, or to the byte before it',
+		fixes: true,
+		replacements: [
+			['  if (pos > 0)\n    return (size_t)pos;\n  else if (pos == 0)', '  if (pos > 0)\n    return (pos - 1 > (lua_Integer)len) ? len + 2 : (size_t)pos;\n  else if (pos == 0)'],
 		],
 	},
 	{
@@ -350,7 +366,8 @@ const PATCHES: Patch[] = [
 					'',
 					'/* runs the function\'s compiled code from pc, if it has some, going on where that leaves off */',
 					'#define wl_baseenter() \\',
-					'  if (cl->p->wl_code != 0 && !trap) { \\',
+					// trap is off for a vararg function whose call hook is still to run
+					'  if (cl->p->wl_code != 0 && !trap && !L->hookmask) { \\',
 					'    savepc(ci); \\',
 					'    int wl_r = wl_base_run(L, ci); \\',
 					'    if (wl_r == 1) return;  /* yielded */ \\',
@@ -686,6 +703,24 @@ const PATCHES: Patch[] = [
 		],
 	},
 	{
+		file: 'lgc.c',
+		why: 'drops what a __gc metamethod left half converted for the host when it failed, as it can run partway through another conversion',
+		replacements: [
+			['static void GCTM (lua_State *L) {\n', 'typedef struct wl_Mark { size_t encoded; size_t functions; int height; } wl_Mark;\nwl_Mark wl_mark (void);\nvoid wl_restore (wl_Mark mark);\n\nstatic void GCTM (lua_State *L) {\n'],
+			['    lu_byte oldgcstp  = g->gcstp;\n', '    lu_byte oldgcstp  = g->gcstp;\n    wl_Mark wl_before = wl_mark();\n'],
+			['    g->gcstp = oldgcstp;  /* restore state */\n', '    g->gcstp = oldgcstp;  /* restore state */\n    wl_restore(wl_before);\n'],
+		],
+	},
+	{
+		file: 'lgc.c',
+		why: 'runs __gc metamethods as code that is running, even on a suspended coroutine (one the host is handing values to), whose status would tell the interpreter that each C function they call had yielded',
+		replacements: [
+			['    TStatus status;\n    lu_byte oldah', '    TStatus status;\n    TStatus wl_status = L->status;\n    lu_byte oldah'],
+			['    L->allowhook = 0;  /* stop debug hooks during GC metamethod */\n', '    L->allowhook = 0;  /* stop debug hooks during GC metamethod */\n    L->status = LUA_OK;\n'],
+			['    L->allowhook = oldah;  /* restore hooks */\n', '    L->allowhook = oldah;  /* restore hooks */\n    L->status = wl_status;\n'],
+		],
+	},
+	{
 		file: 'lstate.h',
 		why: 'remembers the C call depth of the Lua code lua_resume runs, for lua_yieldk to see it has no C frames to unwind',
 		replacements: [
@@ -702,6 +737,15 @@ const PATCHES: Patch[] = [
 		replacements: [
 			['TStatus luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {\n', 'TStatus luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {\n  int wl_olddepth = L->wl_depth;\n'],
 			['  L->nCcalls = oldnCcalls;\n  return lj.status;', '  L->nCcalls = oldnCcalls;\n  L->wl_depth = wl_olddepth;\n  return lj.status;'],
+		],
+	},
+	{
+		file: 'ldo.c',
+		why: 'keeps track of the running coroutine, for a call from the host to count its C calls with those it is nested in (csrc/bridge.c)',
+		replacements: [
+			['#include "lzio.h"\n', '#include "lzio.h"\n\nextern lua_State *wl_running;\n'],
+			['  status = luaD_rawrunprotected(L, resume, &nargs);\n', '  lua_State *wl_outer = wl_running;\n  wl_running = L;\n  status = luaD_rawrunprotected(L, resume, &nargs);\n'],
+			['  status = precover(L, status);\n', '  status = precover(L, status);\n  wl_running = wl_outer;\n'],
 		],
 	},
 	{
@@ -746,13 +790,13 @@ const PATCHES: Patch[] = [
 ];
 
 /**
- * Copies the Lua sources into dir with the patches applied, all of them, so a patched header is the one every source
+ * Copies the Lua sources into dir with the patches applied: all the files, not only those patched, so a patched header is the one every source
  * includes (a header includes its neighbours before anything on the include path).
  */
-function patchLua(luaDir: string, dir: string): void {
+function patchLua(luaDir: string, dir: string, patches: Patch[]): void {
 	fs.rmSync(dir, { recursive: true, force: true });
 	fs.cpSync(luaDir, dir, { recursive: true });
-	for (const { file, why, replacements } of PATCHES) {
+	for (const { file, why, replacements } of patches) {
 		// the copy, so a file can have more than one entry
 		let text = fs.readFileSync(path.join(dir, file), 'utf8');
 		for (const [from, to] of replacements) {
@@ -817,12 +861,55 @@ async function wasiSdk(): Promise<string> {
 	return path.join(dir, asset.name.replace('.tar.gz', ''));
 }
 
+function clangIn(sdk: string): string {
+	return path.join(sdk, 'bin', process.platform === 'win32' ? 'clang.exe' : 'clang');
+}
+
+// Builds .cache/lua-reference.wasm, the lua command for WASI, unless this script built it already, and fetches Lua's tests
+async function reference(): Promise<void> {
+	const config = path.join(root, 'test', 'fuzz', 'reference.h');
+	const file = path.join(cacheDir, 'lua-reference.wasm');
+	const stampFile = path.join(cacheDir, 'lua-reference.txt');
+	const stamp = createHash('sha256').update(fs.readFileSync(import.meta.filename)).update(fs.readFileSync(config))
+		.digest('hex');
+	await fetchArchive(LUA_TESTS.url, LUA_TESTS.sha256, path.join(cacheDir, 'lua-tests'));
+	if (fs.existsSync(file) && fs.existsSync(stampFile) && fs.readFileSync(stampFile, 'utf8') === stamp) {
+		return;
+	}
+	const [luaDir, sdk] = await Promise.all([luaSources(), wasiSdk()]);
+	const dir = path.join(cacheDir, 'lua-reference');
+	patchLua(luaDir, dir, PATCHES.filter(patch => patch.fixes));
+	console.log(`Compiling Lua ${LUA.version} unpatched, to compare with`);
+	const args = [
+		'--target=wasm32-wasip1',
+		`--sysroot=${path.join(sdk, 'share', 'wasi-sysroot')}`,
+		'-std=c17',
+		'-O2',
+		'-mllvm',
+		'-wasm-enable-sjlj',
+		'-D_WASI_EMULATED_SIGNAL',
+		'-D_WASI_EMULATED_PROCESS_CLOCKS',
+		'-include',
+		config,
+	];
+	const sources = fs.readdirSync(dir).filter(name => name.endsWith('.c') && name !== 'luac.c');
+	const objects = await Promise.all(sources.map(async (name) => {
+		const object = path.join(dir, name.replace(/c$/, 'o'));
+		await run(clangIn(sdk), [...args, '-c', path.join(dir, name), '-o', object]);
+		return object;
+	}));
+	const libraries = ['-lsetjmp', '-lwasi-emulated-signal', '-lwasi-emulated-process-clocks'];
+	await run(clangIn(sdk), [...args.slice(0, 2), '-Wl,-z,stack-size=1048576', ...objects, ...libraries, '-o', file]);
+	fs.writeFileSync(stampFile, stamp);
+	console.log(`Wrote ${path.relative(root, file)}`);
+}
+
 async function main(): Promise<void> {
 	const [luaDir, sdk] = await Promise.all([luaSources(), wasiSdk()]);
-	const clang = path.join(sdk, 'bin', process.platform === 'win32' ? 'clang.exe' : 'clang');
+	const clang = clangIn(sdk);
 
 	const patchedDir = path.join(cacheDir, 'lua-patched');
-	patchLua(luaDir, patchedDir);
+	patchLua(luaDir, patchedDir, PATCHES);
 	const sources = [
 		...fs.readdirSync(patchedDir).filter(name => name.endsWith('.c') && !LUA_EXCLUDE.has(name)).map(name => path.join(patchedDir, name)),
 		...fs.readdirSync(path.join(root, 'csrc')).filter(name => name.endsWith('.c')).map(name => path.join(root, 'csrc', name)),
@@ -911,4 +998,8 @@ async function main(): Promise<void> {
 	]);
 }
 
-await main();
+if (flags.reference) {
+	await reference();
+} else {
+	await main();
+}

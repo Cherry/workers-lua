@@ -57,12 +57,12 @@ end
 
 -- A coroutine that waits on a promise yields to the host, through any coroutines that resumed it. Lua code
 -- that runs its own coroutines keeps working: resume passes the wait up, and hands the result back down.
-local function relay(co, ok, first, ...)
-	if ok and first == AWAIT and status(co) == 'suspended' then
-		local promise, owned = ...
+local function relay(co, ok, ...)
+	if ok and (...) == AWAIT and status(co) == 'suspended' then
+		local _, promise, owned = ...
 		return relay(co, resume(co, pcall(await, promise, owned)))
 	end
-	return ok, first, ...
+	return ok, ...
 end
 
 coroutine.resume = function(co, ...)

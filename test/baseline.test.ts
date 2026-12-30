@@ -93,6 +93,25 @@ describe('compiled functions', () => {
 		expect(load(bytecode(result), result).main.run?.()).toBe('none,0,127,255,none,0,127,255,none,255,127,11');
 	});
 
+	it('keeps what a function holds after a <close> variable\'s block ends, whatever its __close leaves on the stack', async () => {
+		const root = project(`
+			local function object(value)
+				return setmetatable({ value = value }, { __close = function(self) self.value = nil end })
+			end
+			return { run = function()
+				do local c <close> = object(37) local function f() end local v = 14 end
+				local x = object(math.floor(2))
+				do local c <close> = object(33) local v = -2 end
+				local y = object(6)
+				return x.value .. ' ' .. y.value
+			end }
+		`);
+		const result = await build({ root, snapshot: false });
+		const compiled = load(bytecode(result), result);
+		expect(compiled.main.run?.()).toBe('2 6');
+		expect(compiled.vm.compiledRuns()).toBeGreaterThan(0);
+	});
+
 	it('fills dense arrays while respecting bounds, sparse keys, and __newindex', async () => {
 		const root = project(`
 			return { run = function()

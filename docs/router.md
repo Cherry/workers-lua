@@ -25,7 +25,7 @@ return router                          -- or { fetch = router.fetch, ... }
 
 Routes are tried in the order you add them.
 
-- A path that matches a route, but only for another method, gets a 405.
+- A path that matches a route, but only for another method, gets a 405, with the methods that do match in its `Allow` header.
 - `HEAD` requests use `GET` routes unless a `HEAD` route matches first.
 - A path that matches nothing gets a 404, or your `notFound` handler.
 - In middleware, `next()` returns a Response even when the route returned a string, so middleware can always change its headers.

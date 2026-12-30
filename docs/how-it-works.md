@@ -119,6 +119,18 @@ None of these change what Lua code sees, except that `next`'s invalid key error 
 
 One more patch is for errors rather than speed: `string.dump(f, 2)` keeps line numbers but not local names. The build uses it for the workers-lua library, so the library's frames in error stacks have line numbers, for 1.8 KiB.
 
+And one fixes a bug Lua has where memory addresses are 32 bits, as they are in WebAssembly: a string position past 2^32, as in `s:sub(1 << 53)`, wrapped round to one inside the string or just before it.
+
+## Testing against Lua
+
+The tests hold the patched interpreter and the compiled code to what Lua does:
+
+- Lua's own test suite passes, interpreted and compiled. Two of its checks don't apply: that code outside a coroutine can't yield, as a Worker's code always runs on one, and that `os.setlocale` rejects names it doesn't know.
+- Random programs and standard library calls give the same results as an unpatched build of Lua, also with the garbage collector running at every allocation.
+- Random values pass between Lua and JavaScript and back, while getters, proxies, `__gc` and `__tojs` call across in the middle.
+
+These run for a few seconds with the other tests, and for an hour every night.
+
 ## libc
 
 libc is trimmed for Workers. wasi-libc's allocator, printf, number parsing, time and stdio are replaced with smaller versions (`csrc/`, mostly adapted from musl).

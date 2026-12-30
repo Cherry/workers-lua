@@ -85,6 +85,7 @@ node --run test
 | --- | --- |
 | `node --run build:wasm` | downloads Lua and wasi-sdk into `.cache`, checked against pinned SHA-256 digests, and builds `wasm/lua.wasm` |
 | `node --run test` | lints, checks types and runs the tests |
+| `node --run fuzz` | runs the fuzz tests for a minute each from a random seed: `-- --seconds 600` for longer, `-- --seed 1234 --seconds 0` for a seed a failure named |
 | `node --run test:package` | installs the packed package into a new project, then runs `init`, `test` and a dry-run deploy |
 | `node bench/vm.ts` | times lua.wasm in Node: compiling, the first request, CPU-bound Lua and request overhead |
 
@@ -93,6 +94,8 @@ node --run test
 - lint: ESLint, StyLua and a Lua linter, plus clang-format, strict warnings and clang-tidy on `csrc/`
 - type checks: TypeScript, and LuaLS on `types/` and the examples
 - tests in Node, workerd and wrangler
+- Lua's own test suite, interpreted and compiled ahead of time
+- a few seeds of each fuzz test: random programs and library calls compared with Lua as it's released, and random values passed between Lua and JavaScript
 
 ### Building lua.wasm
 
@@ -104,6 +107,7 @@ node --run test
 | `--opt`, `--cold-opt` | the optimization levels of the hot sources and of the rest (`O2` and `Oz` by default) |
 | `--out` | writes somewhere other than `wasm/lua.wasm` |
 | `--names` | keeps function names, for size profiles |
+| `--reference` | builds Lua as it's released instead, and fetches Lua's test suite, for the tests to compare with (`node --run build:reference`) |
 
 ## License
 

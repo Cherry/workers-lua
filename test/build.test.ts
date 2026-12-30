@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 import ts from 'typescript';
 import {
@@ -92,6 +94,23 @@ describe('build', () => {
 		const error = await rejection(worker.handlers.fetch(new Request('http://localhost/'), {}, {}));
 		expect(error.message).toMatch(/^workers-lua\/lua\/worker\.lua:\d+: attempt to index a nil value$/);
 		expect(error.stack).toMatch(/\n {4}at worker\.chunks \(workers-lua\/lua\/worker\.lua:\d+\)\n {4}at main\.fetch \(src\/main\.lua:3\)\n/);
+	});
+
+	it('leaves whole files when builds of a project overlap', async () => {
+		const root = project({
+			'src/main.lua': 'return { fetch = function() return \'ok\' end }',
+			'wrangler.toml': 'name = "x"\n',
+		});
+		const cli = path.join(repoRoot, 'dist', 'cli.js');
+		const run = promisify(execFile);
+		await Promise.all(Array.from({ length: 4 }, () => run(process.execPath, [cli, 'build'], { cwd: root })));
+		const written = fs.readdirSync(path.join(root, 'build'));
+		expect(written).toContain('worker.js');
+		expect(written.filter(file => file.endsWith('.tmp'))).toEqual([]);
+		const result = await build({ root });
+		const worker = createWorker({ wasm: new WebAssembly.Module(fs.readFileSync(result.wasmFile)), snapshot: new Uint8Array(fs.readFileSync(result.dataFile)), main: 'main' });
+		const response = await worker.handlers.fetch(new Request('http://localhost/'), {}, {});
+		expect(await response.text()).toBe('ok');
 	});
 
 	it('bundles the sources under their module names and exports the config\'s Durable Objects', async () => {

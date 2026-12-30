@@ -1,0 +1,39 @@
+name: Fuzz
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long to run each fuzz test for
+        default: '1200'
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    name: Fuzz
+    # forks inherit the schedule
+    if: github.repository == 'Cherry/workers-lua'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/cache@v6.1.0
+        with:
+          path: .cache
+          key: wasm-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-wasm.ts') }}
+      - run: npm ci
+      - run: node --run build:wasm
+      - run: node --run build:reference
+      # from a random seed, which it prints; a failure names the seed to run again
+      - run: node --run fuzz -- --seconds "$SECONDS_EACH"
+        env:
+          SECONDS_EACH: ${{ inputs.seconds || '1200' }}

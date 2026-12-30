@@ -56,13 +56,15 @@
 	"scripts": {
 		"build": "tsdown",
 		"build:wasm": "node scripts/build-wasm.ts",
+		"build:reference": "node scripts/build-wasm.ts --reference",
 		"check-types": "tsc -p tsconfig.json",
 		"check-types:lua": "node scripts/check-lua-types.ts",
+		"fuzz": "node scripts/fuzz.ts",
 		"lint": "eslint . && node scripts/lint-lua.ts && node scripts/lint-c.ts",
 		"lint:fix": "eslint . --fix && node scripts/lint-lua.ts --fix && node scripts/lint-c.ts --fix",
 		"prepack": "node --run build:wasm && node --run build",
 		"test": "node --run lint && node --run check-types && node --run test:unit",
-		"test:unit": "node --run build && node --run check-types:lua && vitest run",
+		"test:unit": "node --run build && node --run check-types:lua && node --run build:reference && vitest run",
 		"test:package": "node scripts/test-package.ts"
 	},
 	"engines": {

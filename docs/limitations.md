@@ -50,9 +50,9 @@ Two cases keep the thread for the isolate's life instead:
 
 ## Call depth and crashes
 
-- Calls between Lua and JavaScript can nest 100 deep (Lua calling JavaScript that calls Lua, and so on), as each uses the stacks wasm and JavaScript share. Deeper calls raise an error.
+- Calls between Lua and JavaScript can nest 100 deep (Lua calling JavaScript that calls Lua, and so on), as each uses the stacks wasm and JavaScript share. Deeper calls raise an error, and so do C functions nested too deeply across all of them (a `string.gsub` callback that calls `string.gsub`, and so on).
 - A Lua error or a stack overflow fails only its own request.
-- A crash in the wasm itself, which shouldn't happen, starts a new Lua VM for the next request, and module state is lost. A Durable Object's Lua instance is made again by its constructor, as after an eviction: what it kept in storage is still there, and what it kept in fields is not.
+- A crash in the wasm itself, which shouldn't happen, starts a new Lua VM for the next request, and module state is lost. Calls still waiting in the old one fail. A Durable Object's Lua instance is made again by its constructor, as after an eviction: what it kept in storage is still there, and what it kept in fields is not.
 
 ## Security
 

@@ -27,7 +27,6 @@ export interface CodecHost {
 	release: (ids: number[]) => void;
 }
 
-// Whether value converts to a table: an array, or when deep a plain object, as tolua() in csrc/bridge.c converts
 /** Sets a property of an object made from a table, where a __proto__ key is data rather than the object's prototype. */
 export function setOwn(object: Record<string, unknown>, key: string, value: unknown): void {
 	if (key === '__proto__') {
@@ -37,6 +36,7 @@ export function setOwn(object: Record<string, unknown>, key: string, value: unkn
 	}
 }
 
+// Whether value converts to a table: an array, or when deep a plain object, as tolua() in csrc/bridge.c converts
 function isTable(value: unknown, deep: boolean): boolean {
 	if (Array.isArray(value)) {
 		return true;
@@ -169,12 +169,13 @@ export class Reader {
 
 export class TooDeepError extends Error {}
 
-// Encodes JavaScript values for Lua: arrays and, when deep, plain objects become tables, anything else a JsValue
+// Encodes JavaScript values for Lua: arrays and, when deep, plain objects become tables, anything else a JsValue.
+// Reading a value can run a getter that calls Lua, which encodes another: it goes after what is written so far.
 export class Writer {
 	#bytes = new Uint8Array(256);
 	#view = new DataView(this.#bytes.buffer);
 	#at = 0;
-	// the refs this encoding made, released if it fails
+	// the refs the encodings under way made, released if they fail
 	readonly #refs: number[] = [];
 	readonly #encoder = new TextEncoder();
 
@@ -257,9 +258,11 @@ export class Writer {
 				return false;
 			}
 			if (Array.isArray(value)) {
-				this.#tag(TAG_ARRAY, value.length);
-				for (const item of value) {
-					if (!this.#value(item, deep, depth + 1)) {
+				// as many as it says, even when a getter changes the array, or a proxy gives a length that isn't one
+				const length = value.length >>> 0;
+				this.#tag(TAG_ARRAY, length);
+				for (let i = 0; i < length; i++) {
+					if (!this.#value(value[i], deep, depth + 1)) {
 						return false;
 					}
 				}
@@ -286,25 +289,26 @@ export class Writer {
 		}
 		return true;
 	}
-	// The encoding of value, or undefined when it isn't an array or, when deep, a plain object; throws a
-	// TooDeepError when it is nested too deeply (or recursive) to convert
+
+	// The encoding of value, until the next write, or undefined when it isn't an array or, when deep, a plain object;
+	// throws a TooDeepError when it is nested too deeply (or recursive) to convert
 	write(value: unknown, deep: boolean): Uint8Array | undefined {
-		this.#at = 0;
-		this.#refs.length = 0;
-		let complete: boolean;
+		if (!isTable(value, deep)) {
+			return undefined;
+		}
+		const start = this.#at;
+		const refs = this.#refs.length;
 		try {
-			if (!isTable(value, deep)) {
-				return undefined;
+			if (!this.#value(value, deep, 0)) {
+				throw new TooDeepError();
 			}
-			complete = this.#value(value, deep, 0);
+			this.#refs.length = refs;
+			return this.#bytes.subarray(start, this.#at);
 		} catch (error) {
-			this.host.release(this.#refs);
+			this.host.release(this.#refs.splice(refs));
 			throw error;
+		} finally {
+			this.#at = start;
 		}
-		if (!complete) {
-			this.host.release(this.#refs);
-			throw new TooDeepError();
-		}
-		return this.#bytes.subarray(0, this.#at);
 	}
 }
