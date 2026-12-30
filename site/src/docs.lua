@@ -74,6 +74,7 @@ function M.frame(options)
 		body = body,
 		class = 'docs-page',
 		origin = options.origin,
+		path = options.current,
 		markdown = options.markdown,
 	})
 end
