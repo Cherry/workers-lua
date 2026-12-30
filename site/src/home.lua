@@ -81,7 +81,7 @@ function M.page(origin)
 		START,
 		'</main>',
 	})
-	return layout.page({ body = body, class = 'home', origin = origin })
+	return layout.page({ body = body, class = 'home', origin = origin, path = '/' })
 end
 
 return M

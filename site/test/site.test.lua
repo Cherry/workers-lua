@@ -76,6 +76,14 @@ describe('the site', function()
 		expect(test.fetch('/examples/kv'):text()):toContain('Notes stored in')
 	end)
 
+	it('names one canonical URL for a page, however it is reached', function()
+		local link = '<link rel="canonical" href="https://workers-lua.jross.dev%s">'
+		for _, path in ipairs({ '/', '/docs/getting-started', '/examples' }) do
+			expect(test.fetch(path .. '?ref=elsewhere'):text()):toContain(link:format(path))
+		end
+		expect(test.fetch('/docs/nope'):text()).never:toContain('rel="canonical"')
+	end)
+
 	it('names the Markdown of a page as its alternate', function()
 		local link = '<link rel="alternate" type="text/markdown" href="http://localhost%s">'
 		expect(test.fetch('/docs/testing'):text()):toContain(link:format('/docs/testing.md'))
