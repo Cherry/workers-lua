@@ -12,6 +12,7 @@ import {
 	workerEntrypointClasses,
 	workflowClasses,
 } from './config.js';
+import { writeIfChanged, writeWhole } from './files.js';
 import { LuaVM } from './runtime/lua-vm.js';
 import { snapshotRuntime } from './runtime/worker.js';
 import { writeEnvTypes } from './types.js';
@@ -173,19 +174,11 @@ function collectLua(dir: string, prefix: string[] = [], out = new Map<string, st
 	return out;
 }
 
-// Unchanged output keeps its timestamp, so wrangler dev doesn't reload for nothing
-function writeIfChanged(file: string, data: Buffer): void {
-	if (!fs.existsSync(file) || !data.equals(fs.readFileSync(file))) {
-		fs.writeFileSync(file, data);
-	}
-}
-
 // Random, so requests can't be made to collide in Lua's tables, and kept, so rebuilding unchanged sources changes nothing
 function hashSeed(outDir: string): number {
 	const file = path.join(outDir, 'hash-seed');
 	if (!fs.existsSync(file) || fs.statSync(file).size !== 4) {
-		fs.mkdirSync(outDir, { recursive: true });
-		fs.writeFileSync(file, crypto.randomBytes(4));
+		writeWhole(file, crypto.randomBytes(4));
 	}
 	return fs.readFileSync(file).readUInt32LE();
 }
@@ -419,7 +412,6 @@ export function buildWithConfig(options: BuildOptions, loaded?: LoadedConfig): B
 	];
 	const output = lines.join('\n');
 
-	fs.mkdirSync(path.dirname(outFile), { recursive: true });
 	writeIfChanged(outFile, Buffer.from(output));
 	writeIfChanged(dataFile, Buffer.from(data));
 	if (!options.testModules) {

@@ -1742,6 +1742,8 @@ class FunctionCompiler {
 				this.#helper(next).#address(ra).#call('close')
 					.#afterCode(next);
 				this.#forgetCaptured();
+				// a __close metamethod's frame goes over the registers from here
+				this.#forgetFrom(i.a);
 				return true;
 			}
 			case OP.TBC: {

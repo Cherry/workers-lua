@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { writeIfChanged } from '../files.js';
 import { AOT_SECTION, chunkHash } from '../runtime/aot.js';
 import { compileBaseline } from './baseline.js';
 import { readChunk } from './bytecode.js';
@@ -109,10 +110,7 @@ function writeOrRemove(file: string, data: Uint8Array | undefined): string | und
 		fs.rmSync(file, { force: true });
 		return undefined;
 	}
-	fs.mkdirSync(path.dirname(file), { recursive: true });
-	if (!fs.existsSync(file) || !Buffer.from(data).equals(fs.readFileSync(file))) {
-		fs.writeFileSync(file, data);
-	}
+	writeIfChanged(file, data);
 	return file;
 }
 

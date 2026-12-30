@@ -185,18 +185,6 @@ function thrownFrom(error: unknown, frames: string): unknown {
 
 type AnyFunction = (...args: unknown[]) => unknown;
 
-// A then getter that throws makes no promise Lua could wait on
-function isThenable(value: unknown): boolean {
-	if (value instanceof Promise) {
-		return true;
-	}
-	try {
-		return typeof(value as { then?: unknown; } | null)?.then === 'function';
-	} catch {
-		return false;
-	}
-}
-
 // Whether a value is an object made by {} or Object.create(null); a proxy's getPrototypeOf may throw
 function isPlainObject(value: unknown): boolean {
 	const proto = Object.getPrototypeOf(value) as unknown;
@@ -256,6 +244,8 @@ export class LuaVM {
 	#numberView = new DataView(new ArrayBuffer(0));
 	readonly #codes: number[] = [];
 	#scratch = 0;
+	// whether #resume() is writing arguments to the scratch buffer
+	#writingArgs = false;
 	// whether the thread #resume() last resumed is waiting on a promise
 	#waiting = false;
 	// what a call into wasm threw, which leaves its state unknown, so the VM runs nothing more
@@ -270,7 +260,7 @@ export class LuaVM {
 	readonly #finalizer = finalizationRegistry<number>((ref) => {
 		if (this.#replay || this.#log) {
 			this.#unrefs.push(ref);
-		} else {
+		} else if (this.#broken === undefined) {
 			this.#wasm.wl_unref(ref);
 		}
 	});
@@ -673,7 +663,6 @@ export class LuaVM {
 		return this.#stack.at(-1);
 	}
 
-	// The kind of value Lua receives a host value as
 	// The id of a new ref to value, which Lua holds until it releases it
 	#newRef(value: unknown): number {
 		const id = this.#freeRefs.pop() ?? this.#refs.length;
@@ -681,6 +670,21 @@ export class LuaVM {
 		return id;
 	}
 
+	#isThenable(value: unknown): boolean {
+		if (value instanceof Promise) {
+			return true;
+		}
+		let then: unknown;
+		try {
+			({ then } = value as { then?: unknown; });
+		} catch {
+			// a then getter that throws makes no promise Lua could wait on
+		}
+		this.#throwIfBroken();
+		return typeof then === 'function';
+	}
+
+	// The kind of value Lua receives a host value as
 	#kind(value: unknown): number {
 		switch (typeof value) {
 			case 'undefined': {
@@ -700,13 +704,13 @@ export class LuaVM {
 					return JS_LUA_FUNCTION;
 				}
 				// RPC results (JsRpcPromise) and properties are callable thenables
-				return isThenable(value) ? JS_THENABLE : JS_FUNCTION;
+				return this.#isThenable(value) ? JS_THENABLE : JS_FUNCTION;
 			}
 			case 'object': {
 				if (value === null) {
 					return JS_NIL;
 				}
-				return isThenable(value) ? JS_THENABLE : JS_OBJECT;
+				return this.#isThenable(value) ? JS_THENABLE : JS_OBJECT;
 			}
 			default: {
 				return JS_OBJECT;
@@ -718,9 +722,11 @@ export class LuaVM {
 	// returning -1, for Lua to raise
 	#result(operation: () => unknown): number {
 		try {
-			return this.#hand(operation());
+			const value = operation();
+			this.#throwIfBroken();
+			return this.#hand(value);
 		} catch (error) {
-			this.#rethrowIfBroken(error);
+			this.#throwIfBroken();
 			this.#stack.push(error);
 			return -1;
 		}
@@ -774,20 +780,22 @@ export class LuaVM {
 		return this.#kind(value);
 	}
 
-	// Runs an operation that may throw, leaving what it threw on the stack for Lua to raise
-	// A crash in a call back into the VM, which must end the outer call too rather than become a Lua error in it
-	#rethrowIfBroken(error: unknown): void {
+	// A crash in a call back into the VM ends the outer call too, whether JavaScript threw it on or caught it: Lua can't
+	// go on where it left off, nor take it as an error
+	#throwIfBroken(): void {
 		if (this.#broken !== undefined) {
-			throw error;
+			throw this.#broken;
 		}
 	}
 
+	// Runs an operation that may throw, leaving what it threw on the stack for Lua to raise
 	#guard(operation: () => void): number {
 		try {
 			operation();
+			this.#throwIfBroken();
 			return 0;
 		} catch (error) {
-			this.#rethrowIfBroken(error);
+			this.#throwIfBroken();
 			this.#stack.push(error);
 			return 1;
 		}
@@ -845,16 +853,21 @@ export class LuaVM {
 		if (this.#broken !== undefined) {
 			throw new Error('This Lua VM crashed while running an earlier call, so it can run nothing more', { cause: this.#broken });
 		}
+		if (this.#writingArgs) {
+			return this.#resumeInside(tid, args, ref);
+		}
 		const stack = this.#stack;
 		const base = stack.length;
 		// arguments go in the scratch buffer's slots, as #hand() hands values, except in a recording, which logs them
 		const inline = !this.#log && !this.#replay && args.length <= ARG_SLOTS ? 1 : 0;
 		if (inline) {
-			const view = this.#numbers();
+			this.#writingArgs = true;
 			for (const [i, arg] of args.entries()) {
 				const slot = this.#scratch + (i * ARG_SLOT);
-				view.setInt32(slot, this.#hand(arg, slot + 8), true);
+				const kind = this.#hand(arg, slot + 8);
+				this.#numbers().setInt32(slot, kind, true);
 			}
+			this.#writingArgs = false;
 		} else {
 			for (const arg of args) {
 				stack.push(arg);
@@ -884,6 +897,19 @@ export class LuaVM {
 			throw thrownFrom(value, frames);
 		}
 		return value;
+	}
+
+	// Resumes a thread while another resume writes its arguments, one of which has a then getter that calls Lua: they
+	// share the scratch buffer, so what the other wrote is put back
+	#resumeInside(tid: number, args: unknown[], ref?: number): unknown {
+		const written = new Uint8Array(this.#memory(this.#scratch, SCRATCH_SIZE));
+		this.#writingArgs = false;
+		try {
+			return this.#resume(tid, args, ref);
+		} finally {
+			this.#writingArgs = true;
+			this.#bytes().set(written, this.#scratch);
+		}
 	}
 
 	#imports(): Imports {
@@ -944,6 +970,10 @@ export class LuaVM {
 				const value = this.#pop();
 				(this.#top() as unknown[]).push(value);
 			},
+			height: () => stack.length,
+			truncate: (height: number) => {
+				stack.length = height;
+			},
 			top_type: () => this.#kind(this.#top()),
 			pop: () => {
 				this.#pop();
@@ -957,14 +987,21 @@ export class LuaVM {
 			stash: () => {
 				const value = this.#top();
 				let bytes: Uint8Array;
-				if (typeof value === 'string') {
-					bytes = this.#encoder.encode(value);
-				} else if (value instanceof ArrayBuffer) {
-					bytes = new Uint8Array(value);
-				} else if (ArrayBuffer.isView(value)) {
-					bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-				} else {
-					return -1;
+				try {
+					if (typeof value === 'string') {
+						bytes = this.#encoder.encode(value);
+					} else if (value instanceof ArrayBuffer) {
+						bytes = new Uint8Array(value);
+					} else if (ArrayBuffer.isView(value)) {
+						bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+					} else {
+						return -1;
+					}
+				} catch (error) {
+					// the buffer is detached, as transferring it leaves it
+					this.#throwIfBroken();
+					stack[stack.length - 1] = error;
+					return -2;
 				}
 				stack[stack.length - 1] = bytes;
 				return bytes.length;
@@ -1003,8 +1040,10 @@ export class LuaVM {
 					entries = Object.entries(value as object);
 				} catch {
 					// a getter or proxy that throws leaves the value a JsValue
+					this.#throwIfBroken();
 					return -1;
 				}
+				this.#throwIfBroken();
 				this.#pop();
 				for (const [key, item] of entries) {
 					stack.push(key, item);
@@ -1024,12 +1063,13 @@ export class LuaVM {
 						value = [...value];
 					}
 					encoded = this.#writer.write(value, deep !== 0);
+					this.#throwIfBroken();
 				} catch (error) {
+					this.#throwIfBroken();
 					if (error instanceof TooDeepError) {
 						return -2;
 					}
 					// a getter, proxy or iterator that threw, which Lua raises
-					this.#rethrowIfBroken(error);
 					stack.push(error);
 					return -3;
 				}
@@ -1064,12 +1104,13 @@ export class LuaVM {
 			get_ref_key: (ref: number, key: number, last: number) => {
 				try {
 					const value = (this.#refs[ref] as Record<PropertyKey, unknown>)[this.#keys[key] as PropertyKey];
+					this.#throwIfBroken();
 					if (last !== 0 && value === this.#refs[last]) {
 						return JS_SAME;
 					}
 					return this.#hand(value);
 				} catch (error) {
-					this.#rethrowIfBroken(error);
+					this.#throwIfBroken();
 					stack.push(error);
 					return -1;
 				}
@@ -1122,8 +1163,9 @@ export class LuaVM {
 						stack.push(key, value);
 						count++;
 					}
+					this.#throwIfBroken();
 				} catch (error) {
-					this.#rethrowIfBroken(error);
+					this.#throwIfBroken();
 					// pairs pushed before the throw are cleared when the call into Lua returns
 					stack.push(error);
 					return -1;
@@ -1140,6 +1182,7 @@ export class LuaVM {
 					return isPlainObject(value) ? 2 : 0;
 				} catch {
 					// a revoked proxy
+					this.#throwIfBroken();
 					return 0;
 				}
 			},
@@ -1152,7 +1195,9 @@ export class LuaVM {
 			spawn: (nargs: number) => {
 				const args = stack.splice(stack.length - nargs);
 				const fn = this.#pop() as AnyFunction;
-				stack.push(Promise.try(fn, ...args));
+				const promise = Promise.try(fn, ...args);
+				this.#throwIfBroken();
+				stack.push(promise);
 			},
 			release: (ptr: number, count: number) => {
 				this.#release(new Int32Array(this.#exports.memory.buffer, ptr, count));

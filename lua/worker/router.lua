@@ -49,7 +49,6 @@ local function decode(segment)
 	end))
 end
 
--- A route's parameters for a path's segments, or nil when it doesn't match
 -- The rest of a path after its first count segments, as it is: a wildcard keeps a // or trailing / it holds
 local function rest(path, count)
 	local at = 1
@@ -63,6 +62,7 @@ local function rest(path, count)
 	return sub(path, at)
 end
 
+-- A route's parameters for a path's segments, or nil when it doesn't match
 local function match(route, segments, path)
 	local literals = route.literals
 	local count = #literals
@@ -115,6 +115,26 @@ local function allows(route, method)
 	local wanted = route.method
 	-- HEAD is GET without the body, which the runtime drops
 	return wanted == '*' or wanted == method or (method == 'HEAD' and wanted == 'GET')
+end
+
+-- The methods of the routes that match a path, for a 405's Allow header
+local function methods(routes, segments, path)
+	local names, seen = {}, {}
+	local function add(name)
+		if not seen[name] then
+			seen[name] = true
+			names[#names + 1] = name
+		end
+	end
+	for _, route in ipairs(routes) do
+		if match(route, segments, path) then
+			add(route.method)
+			if route.method == 'GET' then
+				add('HEAD')
+			end
+		end
+	end
+	return table.concat(names, ', ')
 end
 
 -- route.url and route.query are made when first read, since most handlers use neither, and so is an empty params
@@ -273,7 +293,8 @@ function Router:dispatch(request, route)
 		return found.handler(request, route)
 	end
 	if allowed then
-		return worker.Response.text('Method Not Allowed', { status = 405 })
+		local allow = methods(self.routes, segments or split(path), sent)
+		return worker.Response.text('Method Not Allowed', { status = 405, headers = { allow = allow } })
 	end
 	if self.fallback then
 		return self.fallback(request, route)

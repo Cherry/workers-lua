@@ -65,13 +65,20 @@ IMPORT(set_property) void js_set_property(void);
 /* [array, value] -> [array] */
 IMPORT(append) void js_append(void);
 
+/* How many values the host stack holds, and dropping those above a height */
+IMPORT(height) int32_t js_height(void);
+IMPORT(truncate) void js_truncate(int32_t height);
+
 IMPORT(top_type) int32_t js_top_type(void);
 IMPORT(pop) void js_pop(void);
 IMPORT(pop_boolean) int32_t js_pop_boolean(void);
 IMPORT(pop_number) double js_pop_number(void);
 IMPORT(pop_ref) int32_t js_pop_ref(void);
 IMPORT(pop_function) int32_t js_pop_function(void);
-/* Encodes the top string (as UTF-8) or buffer and returns its length in bytes, or -1 for other values */
+/*
+** Encodes the top string (as UTF-8) or buffer and returns its length in bytes, or -1 for other values, or -2 when
+** JavaScript threw (the buffer is detached), leaving what it threw instead
+*/
 IMPORT(stash) int32_t js_stash(void);
 /* Copies the stashed bytes to dest and pops the value they came from */
 IMPORT(take_stash) void js_take_stash(char *dest);
@@ -104,7 +111,6 @@ IMPORT(instance_of) int32_t js_instance_of(void);
 ** JS_SAME, pushing nothing, when it is the value of the ref last (0 for none)
 */
 IMPORT(get_ref_key) int32_t js_get_ref_key(int32_t ref, int32_t key, int32_t last);
-/* [] -> [a value encoded by encode()] */
 /* [args...] -> [result]: refs[fn].apply(refs[self] or undefined for -1, args); returns its kind, or -1 when it threw */
 IMPORT(call_ref) int32_t js_call_ref(int32_t fn, int32_t self, int32_t nargs);
 /* [args...] -> [result]: new refs[ctor](...args); returns its kind, or -1 when it threw */
@@ -115,6 +121,7 @@ IMPORT(construct_ref) int32_t js_construct_ref(int32_t ctor, int32_t nargs);
 */
 IMPORT(encode_ref) int32_t js_encode_ref(int32_t ref, int32_t deep);
 IMPORT(take_encoded) void js_take_encoded(char *dest);
+/* [] -> [a value encoded by encode()] */
 IMPORT(push_encoded) void js_push_encoded(const char *data, int32_t length);
 /* [] -> [element i of a host array, 1-based, or property i of another value]; returns its kind, or -1 when it threw */
 IMPORT(get_ref_index) int32_t js_get_ref_index(int32_t ref, double index);
@@ -154,9 +161,9 @@ static lua_State *mainL;
 /* Yielded ahead of a promise to have the host wait on it: its address is the marker */
 static char AWAIT;
 
-/* JsRef's metatable, compared by address, which is quicker than luaL_testudata's lookup by name */
 /* the metatable marking a table that goes to JavaScript as an array, which arrays from JavaScript keep */
 static char ARRAY_KEY;
+/* JsRef's metatable, compared by address, which is quicker than luaL_testudata's lookup by name */
 static Table *jsrefmeta;
 
 /* Ids of collected JsRefs, released to the host in batches rather than one call each */
@@ -232,6 +239,36 @@ static char *enc_reserve(lua_State *L, size_t n) {
 	return p;
 }
 
+/* The registry references of functions encoded so far, which are the host's once they cross, and released if they don't */
+static struct {
+	int *refs;
+	size_t len;
+	size_t cap;
+} functions;
+
+static void dropfunctions(size_t len) {
+	while (functions.len > len) {
+		luaL_unref(mainL, LUA_REGISTRYINDEX, functions.refs[--functions.len]);
+	}
+}
+
+/* A registry reference to the function at idx */
+static int reffunction(lua_State *L, int idx) {
+	if (functions.len == functions.cap) {
+		size_t cap = functions.cap ? functions.cap * 2 : 16;
+		int *refs = realloc(functions.refs, cap * sizeof(int));
+		if (refs == NULL) {
+			luaL_error(L, "not enough memory to pass a function to JavaScript");
+		}
+		functions.refs = refs;
+		functions.cap = cap;
+	}
+	lua_pushvalue(L, idx);
+	int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	functions.refs[functions.len++] = ref;
+	return ref;
+}
+
 static void enc_tag(lua_State *L, int tag) {
 	*enc_reserve(L, 1) = (char)tag;
 }
@@ -242,15 +279,38 @@ static void enc_u32(lua_State *L, int tag, uint32_t n) {
 	memcpy(p + 1, &n, 4);
 }
 
+/*
+** How far a conversion has got. Lua code that runs partway through one (__tojs, __gc, __close) restores it, as a
+** conversion that failed inside that code, and was caught, leaves behind what it had converted.
+*/
+typedef struct wl_Mark {
+	size_t encoded;
+	size_t functions;
+	int height;
+} wl_Mark;
+
+wl_Mark wl_mark(void) {
+	return (wl_Mark){enc.len, functions.len, js_height()};
+}
+
+void wl_restore(wl_Mark mark) {
+	enc.len = mark.encoded;
+	dropfunctions(mark.functions);
+	js_truncate(mark.height);
+}
+
+/* Calls a __tojs metamethod on the stack with the value at idx, leaving what it returns in its place */
+static void calltojs(lua_State *L, int idx) {
+	lua_pushvalue(L, idx);
+	wl_Mark mark = wl_mark();
+	lua_call(L, 1, 1);
+	wl_restore(mark);
+}
+
 static void encode(lua_State *L, int idx, int depth);
 
-/* Calls a __tojs metamethod on the stack with the value at idx, and encodes what it returns */
 static void encode_tojs(lua_State *L, int idx, int depth) {
-	lua_pushvalue(L, idx);
-	/* what a conversion inside the call left behind, if it failed and was caught, isn't part of this one */
-	size_t mark = enc.len;
-	lua_call(L, 1, 1);
-	enc.len = mark;
+	calltojs(L, idx);
 	encode(L, -1, depth + 1);
 	lua_pop(L, 1);
 }
@@ -298,7 +358,10 @@ static void encode_table(lua_State *L, int idx, int depth) {
 		return;
 	}
 
-	enc_u32(L, TAG_OBJECT, (uint32_t)count);
+	/* counted again, as a __tojs or __gc metamethod can change the table */
+	size_t counted = enc.len + 1;
+	uint32_t pairs = 0;
+	enc_u32(L, TAG_OBJECT, 0);
 	lua_pushnil(L);
 	while (lua_next(L, idx)) {
 		int keytype = lua_type(L, -2);
@@ -309,7 +372,9 @@ static void encode_table(lua_State *L, int idx, int depth) {
 		encode(L, -2, depth + 1);
 		encode(L, -1, depth + 1);
 		lua_pop(L, 1);
+		pairs++;
 	}
+	memcpy(enc.data + counted, &pairs, 4);
 }
 
 static void encode(lua_State *L, int idx, int depth) {
@@ -337,8 +402,7 @@ static void encode(lua_State *L, int idx, int depth) {
 			return;
 		}
 		case LUA_TFUNCTION:
-			lua_pushvalue(L, idx);
-			enc_u32(L, TAG_FUNCTION, (uint32_t)luaL_ref(L, LUA_REGISTRYINDEX));
+			enc_u32(L, TAG_FUNCTION, (uint32_t)reffunction(L, idx));
 			return;
 		case LUA_TUSERDATA: {
 			JsRef *ref = testref(L, idx);
@@ -391,8 +455,7 @@ static void tojs(lua_State *L, int idx, int depth) {
 				return;
 			}
 			if (luaL_getmetafield(L, idx, "__tojs") != LUA_TNIL) {
-				lua_pushvalue(L, idx);
-				lua_call(L, 1, 1);
+				calltojs(L, idx);
 				tojs(L, -1, depth + 1);
 				lua_pop(L, 1);
 				return;
@@ -401,9 +464,11 @@ static void tojs(lua_State *L, int idx, int depth) {
 		}
 		case LUA_TTABLE: {
 			size_t start = enc.len;
+			size_t before = functions.len;
 			encode_table(L, idx, depth);
 			js_push_encoded(enc.data + start, (int32_t)(enc.len - start));
 			enc.len = start;
+			functions.len = before;
 			return;
 		}
 		default:
@@ -1025,6 +1090,9 @@ static int core_frombytes(lua_State *L) {
 	luaL_checkany(L, 1);
 	tojs(L, 1, 0);
 	int32_t len = js_stash();
+	if (len == -2) {
+		return throwjs(L);
+	}
 	if (len < 0) {
 		js_pop();
 		return luaL_typeerror(L, 1, "ArrayBuffer, typed array or string");
@@ -1135,7 +1203,6 @@ static int luaopen_core(lua_State *L) {
 
 /* ---------------------------------------------------------------- threads */
 
-/* Runs a thread's function, then hands its results to the host and returns how many there are */
 /* Hands its arguments, a finished thread's results, to the host */
 static int pushresults(lua_State *L) {
 	int n = lua_gettop(L);
@@ -1388,27 +1455,38 @@ EXPORT(wl_global) void wl_global(const char *name) {
 	lua_pop(mainL, 1);
 }
 
-/* Creates a thread to run the function the host holds as ref, and returns the thread's id */
 /* Threads that finished, kept for the next call rather than made for each */
 #define THREAD_POOL 32
 static int32_t pool[THREAD_POOL];
 static int pooled;
 
-static int32_t threadresume(int32_t tid, int32_t nargs, int32_t inl);
-EXPORT(wl_thread_resume) int32_t wl_thread_resume(int32_t tid, int32_t nargs, int32_t inl);
+static int32_t resumethread(int32_t tid, int32_t nargs, const char *args);
 
 /* Resumes from the host, which outside any other resume can't be inside a table conversion, even one an error ended */
 static int resumes;
 #define MAX_NESTING 100
 
+/* The coroutine lua_resume is running (the patch to ldo.c) */
+lua_State *wl_running;
+
 /* The thread wl_thread_start last started, for the host to resume once what it waits on settles */
 static int32_t started;
+
+/*
+** Copies arguments the host left in the scratch buffer (inl set) to args, before anything can collect garbage, whose
+** __gc metamethods may use the bridge, overwriting them. Returns NULL when they are all on the host stack instead.
+*/
+static const char *copyargs(char *args, int32_t nargs, int32_t inl) {
+	return inl ? memcpy(args, scratch, (size_t)nargs * ARG_SLOT) : NULL;
+}
 
 /*
 ** Calls the function the registry holds at ref on a new thread, as wl_thread_resume() resumes one: the thread is
 ** wl_thread_started()'s until the next start.
 */
 EXPORT(wl_thread_start) int32_t wl_thread_start(int32_t ref, int32_t nargs, int32_t inl) {
+	char buffer[SCRATCH_SIZE];
+	const char *args = copyargs(buffer, nargs, inl);
 	int32_t tid;
 	lua_State *T;
 	if (pooled > 0) {
@@ -1420,7 +1498,7 @@ EXPORT(wl_thread_start) int32_t wl_thread_start(int32_t ref, int32_t nargs, int3
 	}
 	/* the function is the thread's body, so a yield in its code returns to lua_resume without a C frame to unwind */
 	lua_rawgeti(T, LUA_REGISTRYINDEX, ref);
-	int32_t result = wl_thread_resume(tid, nargs, inl);
+	int32_t result = resumethread(tid, nargs, args);
 	/* after it runs, which may start others */
 	started = tid;
 	return result;
@@ -1439,7 +1517,9 @@ static void endthread(int32_t tid, lua_State *T, int finished) {
 	}
 	if (!finished) {
 		/* an error leaves the thread's stack as it was, so its <close> variables are still to close */
-		lua_closethread(T, mainL);
+		wl_Mark mark = wl_mark();
+		lua_closethread(T, wl_running);
+		wl_restore(mark);
 	}
 	luaL_unref(mainL, LUA_REGISTRYINDEX, tid);
 }
@@ -1450,11 +1530,19 @@ static void endthread(int32_t tid, lua_State *T, int finished) {
 ** or -2 with the error pushed when it failed. A thread that ends is released.
 */
 EXPORT(wl_thread_resume) int32_t wl_thread_resume(int32_t tid, int32_t nargs, int32_t inl) {
+	char buffer[SCRATCH_SIZE];
+	return resumethread(tid, nargs, copyargs(buffer, nargs, inl));
+}
+
+static int32_t threadresume(int32_t tid, int32_t nargs, const char *args);
+
+static int32_t resumethread(int32_t tid, int32_t nargs, const char *args) {
 	if (resumes == 0) {
 		enc.len = 0;
+		dropfunctions(0);
 	}
 	resumes++;
-	int32_t result = threadresume(tid, nargs, inl);
+	int32_t result = threadresume(tid, nargs, args);
 	resumes--;
 	if (resumes == 0) {
 		/* a batch that isn't full would keep the host's objects alive until Lua collects enough more to fill it */
@@ -1463,19 +1551,18 @@ EXPORT(wl_thread_resume) int32_t wl_thread_resume(int32_t tid, int32_t nargs, in
 	return result;
 }
 
-static int32_t threadresume(int32_t tid, int32_t nargs, int32_t inl) {
+static int32_t threadresume(int32_t tid, int32_t nargs, const char *args) {
 	lua_State *T = getthread(tid);
 	if (!lua_checkstack(T, nargs + LUA_MINSTACK)) {
+		/* errors go above their frames, as pusherror() leaves them */
+		js_push_string("", 0);
 		js_push_string("too many arguments", 18);
 		luaL_unref(mainL, LUA_REGISTRYINDEX, tid);
 		return -2;
 	}
 	int base = lua_gettop(T);
 	lua_settop(T, base + nargs);
-	if (inl) {
-		/* a copy, which collecting garbage (running __gc metamethods that use the bridge) can't overwrite */
-		char args[SCRATCH_SIZE];
-		memcpy(args, scratch, (size_t)nargs * ARG_SLOT);
+	if (args) {
 		for (int i = 1; i <= nargs; i++) {
 			int32_t kind;
 			memcpy(&kind, args + (i - 1) * ARG_SLOT, 4);
@@ -1503,13 +1590,15 @@ static int32_t threadresume(int32_t tid, int32_t nargs, int32_t inl) {
 	/* Lua calling JavaScript calling Lua, and so on, uses the C and JavaScript stacks, which mustn't run out in wasm */
 	if (resumes > MAX_NESTING) {
 		static const char deep[] = "calls between Lua and JavaScript nested too deeply";
+		js_push_string("", 0);
 		js_push_string(deep, sizeof deep - 1);
 		endthread(tid, T, 0);
 		return -2;
 	}
 
 	int nres;
-	int status = lua_resume(T, mainL, nargs, &nres);
+	/* nested in another call, it counts that one's C calls as its own, as both use the one C stack */
+	int status = lua_resume(T, wl_running, nargs, &nres);
 	if (status == LUA_YIELD) {
 		if (nres == 3 && lua_touserdata(T, -3) == &AWAIT) {
 			tojs(T, -2, 0);
@@ -1525,7 +1614,6 @@ static int32_t threadresume(int32_t tid, int32_t nargs, int32_t inl) {
 			lua_pop(T, nres);
 			return -1;
 		}
-		/* above its frames, as pusherror() leaves a failed thread's error */
 		js_push_string("", 0);
 		js_push_string("attempt to yield from outside a coroutine", 41);
 		endthread(tid, T, 0);
@@ -1567,6 +1655,7 @@ static int32_t threadresume(int32_t tid, int32_t nargs, int32_t inl) {
 */
 EXPORT(wl_thread_drop) void wl_thread_drop(int32_t tid) {
 	enc.len = 0;
+	dropfunctions(0);
 	resumes++;
 	endthread(tid, getthread(tid), 0);
 	resumes--;

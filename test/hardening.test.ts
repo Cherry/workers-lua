@@ -50,6 +50,41 @@ describe('failures stay in their request', () => {
 		expect(await run(nested(500))).toMatch(/^false .*calls between Lua and JavaScript nested too deeply/);
 	});
 
+	it('ends a call that JavaScript crashed the VM in, even if it caught the crash, and answers the next in a new VM', async () => {
+		// calls Lua with less and less of the stack left, until it runs out inside the VM
+		const deep = (callback: () => unknown): unknown => {
+			try {
+				return deep(callback);
+			} catch {
+				return callback();
+			}
+		};
+		const crash = (callback: () => unknown) => {
+			try {
+				deep(callback);
+			} catch {
+				// as code that ignores errors would
+			}
+			return 'went on';
+		};
+		const worker = luaWorker(`${js}
+			local requests = 0
+			local function nest(n) return n == 0 and '' or (string.gsub('x', 'x', function() return nest(n - 1) end)) end
+			return { fetch = function(request, env)
+				requests = requests + 1
+				if env.slow then return env.slow() end
+				if env.crash then return env.crash(function() return nest(100) end) end
+				return 'request ' .. requests
+			end }`);
+		expect(await fetchText(worker)).toBe('request 1');
+		const { promise, resolve } = Promise.withResolvers<string>();
+		const waiting = fetchText(worker, { slow: () => promise });
+		await expect(fetchText(worker, { crash })).rejects.toThrow();
+		resolve('late');
+		await expect(waiting).rejects.toThrow('This Lua VM crashed');
+		expect(await fetchText(worker)).toBe('request 1');
+	});
+
 	it('raises what a getter, proxy or iterator throws while Lua reads a value', async () => {
 		const throwing = new Proxy({}, {
 			ownKeys() {
@@ -80,6 +115,30 @@ describe('failures stay in their request', () => {
 		expect(lines[0]).toBe('false no keys');
 		expect(lines[1]).toBe('false iterator broke');
 		expect(lines[2]).toMatch(/^false .*revoked/);
+	});
+});
+
+describe('Lua\'s own library', () => {
+	it('returns no more from coroutine.resume and wrap than the coroutine gave', async () => {
+		expect(await run(`local co = coroutine.create(function() coroutine.yield() end)
+			local yielded = select('#', coroutine.resume(co))
+			local returned = select('#', coroutine.resume(co))
+			return yielded .. ' ' .. returned .. ' ' .. select('#', coroutine.wrap(function() end)())`)).toBe('1 1 0');
+	});
+
+	it('takes a string position past 2^32 as past the end, but one just past it as valid', async () => {
+		expect(await run(`local far = (1 << 32) + 1
+			local results = table.pack(
+				('abc'):sub(1 << 53) == '',
+				select('#', ('abc'):byte(far)) == 0,
+				('abc'):find('a', far) == nil,
+				('abc'):gmatch('a', far)() == nil,
+				not pcall(string.unpack, 'b', 'abc', far),
+				('abc'):find('', 4) == 4,
+				string.unpack('c0', 'abc', 4) == ''
+			)
+			for i = 1, results.n do results[i] = tostring(results[i]) end
+			return table.concat(results, ' ')`)).toBe('true true true true true true true');
 	});
 });
 
