@@ -111,6 +111,8 @@ out:write(coroutine.wrap(main.run)())
 out:close()`);
 		const wasi = new WASI({ version: 'preview1', args: ['lua', '/run/run.lua'], preopens: { '/run': dir }, returnOnExit: true });
 		wasi.start(new WebAssembly.Instance(released, wasi.getImportObject() as WebAssembly.Imports));
+		// Node never closes the preopened directory (the first descriptor after stdio), and a long run would use them all up
+		wasi.wasiImport.fd_close(3);
 		return fs.readFileSync(path.join(dir, 'log'), 'latin1');
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
