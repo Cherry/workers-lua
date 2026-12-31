@@ -82,7 +82,7 @@ const run = promisify(execFile);
 interface Patch {
 	file: string;
 	why: string;
-	// for a bug in Lua itself, which the reference build has fixed too
+	// for a bug in Lua itself or a result C's library gets wrong, which the reference build has fixed too
 	fixes?: boolean;
 	replacements: [from: string, to: string][];
 }
@@ -412,6 +412,7 @@ const PATCHES: Patch[] = [
 	{
 		file: 'llimits.h',
 		why: 'takes x ^ 0.5 as a square root, which is exact to the last bit and several times faster, with the results pow has for -0.0 and -math.huge',
+		fixes: true,
 		replacements: [
 			['  ((void)L, (b == 2) ? (a)*(a) : l_mathop(pow)(a,b))', '  ((void)L, (b == 2) ? (a)*(a) : \\\n   (b == 0.5 && (a) >= 0) ? __builtin_sqrt((a) + 0.0) : l_mathop(pow)(a,b))'],
 		],
