@@ -6,6 +6,12 @@
 // anywhere. Wasm locals only cache registers, with what's known of their types, to save loading and checking them.
 import { functionName, protoNodes } from './analyze.js';
 import { basicBlocks, structure } from './cfg.js';
+import {
+	CallPredictor,
+	LIBRARY,
+	libraryName,
+	moveRegisters,
+} from './inline.js';
 import { OP, decode, writes } from './opcodes.js';
 import {
 	F64,
@@ -14,8 +20,10 @@ import {
 	I64,
 } from './wasm.js';
 
-import type { Proto } from './bytecode.js';
-import type { Block, Structure } from './cfg.js';
+import type { ProtoNode } from './analyze.js';
+import type { Constant, Proto } from './bytecode.js';
+import type { Block as PlainBlock, Structure } from './cfg.js';
+import type { Site } from './inline.js';
 import type { Instruction } from './opcodes.js';
 import type { FuncType, ValType } from './wasm.js';
 
@@ -24,6 +32,54 @@ export interface BaselineModule {
 	add: (type: FuncType, body: FunctionBody) => number;
 	imported: (name: string) => number;
 	typeIndex: (type: FuncType) => number;
+	/** an address in the runtime, as the exported function wl_b_<name> returns it */
+	constant: (name: string) => number;
+	/** where in the function table the compiled functions' slots start */
+	tableBase: number;
+}
+
+/** A function to compile in place of a call, when the call turns out to be to it. */
+interface Target {
+	node: ProtoNode;
+	/** its index in the function table, which its prototype has as wl_code */
+	slot: number;
+}
+
+/** Finds what to compile in place of each of a function's calls, by the call's pc. */
+type Plan = (node: ProtoNode, site?: Site) => Map<number, Target>;
+
+/** The function being compiled, or one compiled in place of a call in it. Its registers are part of the same stack. */
+interface Frame {
+	id: number;
+	node: ProtoNode;
+	proto: Proto;
+	/** where its instructions start in the compiler's code */
+	start: number;
+	/** what's only there for a function compiled in place */
+	call?: {
+		parent: Frame;
+		/** the call's pc in the compiler's code */
+		pc: number;
+		/** the register with the function, which its own registers start after */
+		register: number;
+		/** how many results the call wants */
+		results: number;
+		slot: number;
+		/** the block that goes on with a call the interpreter has to finish, and the block after the call */
+		leave: number;
+		next: number;
+	};
+	/** whether its code uses its constants' address */
+	constants: boolean;
+}
+
+interface Block extends Omit<PlainBlock, 'term'> {
+	frame: Frame;
+	term: PlainBlock['term']
+		/** a call, by what's compiled in place of it from 'inlined' on, or by the call itself */
+		| { kind: 'inline'; pc: number; callee: Frame; inlined: number; called: number; }
+		/** where code compiled in place gives the rest of the function to the interpreter */
+		| { kind: 'leave'; callee: Frame; to: number; };
 }
 
 export interface BaselineInfo {
@@ -55,6 +111,7 @@ const TAG_ONLY = NIL | FALSE | TRUE;
 // The tag of each type but OTHER, with the collectable bit where the value is an object (lobject.h)
 const TAGS = new Map([[NIL, 0x00], [FALSE, 0x01], [TRUE, 0x11], [INT, 0x03], [FLOAT, 0x13], [SHORT, 0x44], [LONG, 0x54], [TABLE, 0x45]]);
 const TAG_LUA_FUNCTION = 0x46;
+const TAG_C_FUNCTION = 0x16;
 const COLLECTABLE = 0x40;
 const BLACK = 0x20;
 
@@ -62,10 +119,15 @@ const BLACK = 0x20;
 const SLOT = 16;
 const TAG = 8;
 const L_TOP = 8;
+const L_GLOBAL = 12;
 const L_CI = 16;
 const L_STACK_LAST = 20;
+const L_TBCLIST = 32;
 const L_HOOKMASK = 116;
 const L_DEPTH = 120;
+// mt[LUA_TSTRING]
+const G_STRING_META = 284;
+
 const CI_TOP = 4;
 const CI_PREVIOUS = 8;
 const CI_NEXT = 12;
@@ -77,16 +139,19 @@ const CL_UPVALS = 16;
 const P_NUMPARAMS = 6;
 const P_MAXSTACKSIZE = 8;
 const P_K = 48;
+const P_COMPILED = 84;
 const P_CODE = 52;
 const P_DIRECT = 92;
 const UPVAL_V = 8;
 const MARKED = 5;
 const TS_SHRLEN = 7;
-const TS_LNGLEN = 12;
 const TS_HASH = 8;
+const TS_LNGLEN = 12;
+const TS_CONTENTS = 16;
 const T_FLAGS = 6;
 // ltm.h's maskflags
 const METHOD_FLAGS = 0x3F;
+const NO_GC = 1 << 2;
 const T_LSIZENODE = 7;
 const T_ASIZE = 8;
 const T_ARRAY = 12;
@@ -163,7 +228,11 @@ const WASM = {
 	i64ShrS: 0x87,
 	i64ShrU: 0x88,
 	f64Neg: 0x9A,
+	f64Abs: 0x99,
+	f64Ceil: 0x9B,
 	f64Floor: 0x9C,
+	f64Sqrt: 0x9F,
+	i64TruncF64S: 0xB0,
 	f64Add: 0xA0,
 	f64Sub: 0xA1,
 	f64Mul: 0xA2,
@@ -177,6 +246,7 @@ const WASM = {
 } as const;
 
 const VOID = 0x40;
+const OPENS = new Set<number>([WASM.block, WASM.loop, WASM.if]);
 
 // csrc/baseline.c's BASE_RETURNED
 const RETURNED = -3;
@@ -208,6 +278,11 @@ const MAX_DEPTH = 160;
 
 const COMPILED_TYPE: FuncType = { params: [I32, I32, I32], results: [I32] };
 
+// what compiling calls in place may add to a function, in instructions, and how deep it goes
+const MAX_INLINED_CODE = 400;
+const MAX_INLINED_DEPTH = 4;
+const MAX_REGISTERS = 250;
+
 // past this many instructions a function stays interpreted, as V8 takes long to compile a huge function
 const MAX_CODE = 6000;
 
@@ -236,6 +311,16 @@ interface Ref {
 }
 
 type Source = Ref | { register: number; };
+
+/**
+ * The locals that remember where a method or field was: the node it's in, and the table or metatable it was found through.
+ * Code that may move nodes, free a table or give one of them a method forgets the last two.
+ */
+interface Lookup {
+	object: number;
+	metatable: number;
+	node: number;
+}
 
 type Operand = { register: number; } | { int?: bigint; float: number; };
 
@@ -445,10 +530,39 @@ function reads(code: Uint32Array, pc: number): Reads {
 	}
 }
 
-function targets({ term }: Block): number[] {
+/** A function's terminator, with its blocks' ids and its pcs moved up. */
+function moveTerm(term: PlainBlock['term'], blocks: number, pcs: number): PlainBlock['term'] {
 	switch (term.kind) {
 		case 'goto': {
+			return { ...term, to: term.to + blocks };
+		}
+		case 'test': {
+			return { ...term, pc: term.pc + pcs, taken: term.taken + blocks, fall: term.fall + blocks };
+		}
+		case 'forprep': {
+			return { ...term, pc: term.pc + pcs, enter: term.enter + blocks, skip: term.skip + blocks };
+		}
+		case 'forloop':
+		case 'tforloop': {
+			return { ...term, pc: term.pc + pcs, again: term.again + blocks, exit: term.exit + blocks };
+		}
+		default: {
+			return { ...term, pc: term.pc + pcs };
+		}
+	}
+}
+
+function termTargets({ term, frame }: Block): number[] {
+	switch (term.kind) {
+		case 'goto':
+		case 'leave': {
 			return [term.to];
+		}
+		case 'inline': {
+			return [term.inlined, term.called];
+		}
+		case 'return': {
+			return frame.call ? [frame.call.next] : [];
 		}
 		case 'test': {
 			return [term.taken, term.fall];
@@ -464,6 +578,11 @@ function targets({ term }: Block): number[] {
 			return [];
 		}
 	}
+}
+
+function targets(block: Block): number[] {
+	const { call } = block.frame;
+	return call ? [...termTargets(block), call.leave] : termTargets(block);
 }
 
 interface Loop {
@@ -515,8 +634,13 @@ function findLoops(successors: Map<number, number[]>, shape: Structure): { loops
 }
 
 class FunctionCompiler {
+	// the function's instructions, then those of each function compiled in place
 	readonly #code: Uint32Array;
-	readonly #blocks: Block[];
+	readonly #blocks: Block[] = [];
+	readonly #root: Frame;
+	readonly #rootLength: number;
+	// how many registers the function and those compiled in place use
+	#size = 0;
 	// a block of its own for where compiled code is entered
 	readonly #entry: number;
 	// registers closures capture, which other code can write, so locals can't cache them
@@ -528,7 +652,7 @@ class FunctionCompiler {
 	// each block's state at its start
 	readonly #states = new Map<number, State>();
 	// which of the closure's addresses the code uses
-	readonly #uses = { constants: false, code: false, closure: false };
+	readonly #uses = { code: false, closure: false };
 	#loops = new Map<number, Loop>();
 	#outer: number[] = [];
 	#shape: Structure | undefined;
@@ -539,12 +663,29 @@ class FunctionCompiler {
 	// that may have moved it
 	#nodes = new Map<string, number>();
 	#inherited = new Map<number, Map<string, number>>();
+	// what the code looks up in loops: each method, by its object's register and its name, and global or field of one
+	readonly #lookups = new Set<string>();
+	#looped = new Set<number>();
+	// the calls with the function they likely call compiled in place
+	readonly #placed = new Set<number>();
+	// the instruction being compiled
+	#pc = 0;
+	// the frame of the code being emitted, the wasm blocks around it (none while analyzing), and those it opened itself
+	#frame: Frame;
+	#context: Context[] | undefined;
+	#nesting = 0;
+	// while analyzing, the states a block leaves code compiled in place with
+	#leaves: State[] = [];
 
-	constructor(readonly proto: Proto, readonly module: BaselineModule) {
-		this.#code = proto.code;
-		this.#blocks = basicBlocks(proto.code);
+	constructor(node: ProtoNode, readonly module: BaselineModule, plan: Plan) {
+		const { proto } = node;
+		const code: number[] = [];
+		this.#rootLength = proto.code.length;
+		this.#root = this.#addFrame(node, code, plan, [node.proto]);
+		this.#frame = this.#root;
+		this.#code = Uint32Array.from(code);
 		this.#entry = this.#blocks.length;
-		this.#blocks.push({ id: this.#entry, start: 0, body: [], term: { kind: 'goto', to: 0 } });
+		this.#blocks.push({ id: this.#entry, start: 0, body: [], term: { kind: 'goto', to: 0 }, frame: this.#root });
 		for (const child of proto.protos) {
 			for (const upvalue of child.upvalues) {
 				if (upvalue.instack) {
@@ -555,20 +696,77 @@ class FunctionCompiler {
 		this.#findLive();
 	}
 
+	// ---- functions compiled in place
+
+	// Adds a function's instructions and blocks, and those of the functions compiled in place of its calls
+	#addFrame(node: ProtoNode, code: number[], plan: Plan, active: Proto[], call?: Frame['call'], site?: Site): Frame {
+		const { proto } = node;
+		const frame: Frame = { id: code.length, node, proto, start: code.length, call, constants: false };
+		const moved = call ? call.register + 1 : 0;
+		for (const word of proto.code) {
+			code.push(moved > 0 ? moveRegisters(word, moved) : word);
+		}
+		this.#size = Math.max(this.#size, moved + proto.maxstacksize);
+		const first = this.#blocks.length;
+		for (const block of basicBlocks(proto.code)) {
+			this.#blocks.push({ ...block, id: block.id + first, start: block.start + frame.start, body: block.body.map(pc => pc + frame.start), term: moveTerm(block.term, first, frame.start), frame });
+		}
+		for (const [pc, target] of plan(node, site)) {
+			const at = frame.start + pc;
+			const { a } = decode(code[at] ?? 0);
+			const callee = target.node.proto;
+			if (active.length <= MAX_INLINED_DEPTH && !active.includes(callee) && a + 1 + callee.maxstacksize <= MAX_REGISTERS
+				&& code.length + callee.code.length <= this.#rootLength + MAX_INLINED_CODE) {
+				this.#inline(frame, at, target, code, plan, active, { node, pc, site });
+			}
+		}
+		return frame;
+	}
+
+	// Splits the block a call is in, for the function it likely calls to run in place of it
+	#inline(frame: Frame, pc: number, { node: callee, slot }: Target, code: number[], plan: Plan, active: Proto[], site: Site): void {
+		const block = this.#blocks.find(({ frame: of, body }) => of === frame && body.includes(pc));
+		if (!block) {
+			return;
+		}
+		const { a, c } = decode(code[pc] ?? 0);
+		const index = block.body.indexOf(pc);
+		const next = this.#blocks.length;
+		const [called, leave, inlined] = [next + 1, next + 2, next + 3];
+		this.#blocks.push(
+			{ id: next, start: pc + 1, body: block.body.slice(index + 1), term: block.term, frame },
+			{ id: called, start: pc, body: [pc], term: { kind: 'goto', to: next }, frame },
+		);
+		// its place, until there's a frame for it
+		const leaving: Block = { id: leave, start: pc, body: [], term: { kind: 'goto', to: next }, frame };
+		this.#blocks.push(leaving);
+		const call = { parent: frame, pc, register: a, results: c - 1, slot, leave, next };
+		const inner = this.#addFrame(callee, code, plan, [...active, callee.proto], call, site);
+		leaving.term = { kind: 'leave', callee: inner, to: next };
+		block.body = block.body.slice(0, index);
+		block.term = { kind: 'inline', pc, callee: inner, inlined, called };
+		this.#placed.add(pc);
+	}
+
 	// ---- analysis of the bytecode
 
 	#instructions({ body, term }: Block): number[] {
-		return term.kind === 'goto' ? body : [...body, term.pc];
+		return term.kind === 'goto' || term.kind === 'leave' ? body : [...body, term.pc];
 	}
 
 	// Being wrong about which registers are live only costs speed, since the Lua stack always holds them all
 	#findLive(): void {
-		const size = this.proto.maxstacksize;
+		const size = this.#size;
 		let changed = true;
 		while (changed) {
 			changed = false;
 			for (const block of this.#blocks.toReversed()) {
 				const live = new Set(targets(block).flatMap(next => [...(this.#live.get(next) ?? [])]));
+				for (const register of live) {
+					if (register >= this.#leftFrom(block)) {
+						live.delete(register);
+					}
+				}
 				for (const pc of this.#instructions(block).toReversed()) {
 					const [first, last] = writes(this.#code, pc) ?? [0, -1];
 					for (let register = first; register <= Math.min(last, size - 1); register++) {
@@ -593,6 +791,14 @@ class FunctionCompiler {
 		}
 	}
 
+	// The register a block leaves a call's results from, when it ends what was compiled in place of the call
+	#leftFrom({ term, frame }: Block): number {
+		if (term.kind === 'leave') {
+			return term.callee.call?.register ?? Infinity;
+		}
+		return term.kind === 'return' ? frame.call?.register ?? Infinity : Infinity;
+	}
+
 	#findWanted(): void {
 		for (const [header, { blocks }] of this.#loops) {
 			const wanted = new Set<number>();
@@ -611,6 +817,13 @@ class FunctionCompiler {
 	// ---- emitting
 
 	#op(...ops: number[]): this {
+		for (const op of ops) {
+			if (OPENS.has(op)) {
+				this.#nesting++;
+			} else if (op === WASM.end) {
+				this.#nesting--;
+			}
+		}
 		this.#body.byte(...ops);
 		return this;
 	}
@@ -664,10 +877,67 @@ class FunctionCompiler {
 	// The start of a call to a helper that may raise an error or run other code: the state, the frame, and what the
 	// interpreter would have in ci->u.l.savedpc
 	#helper(next: number): this {
-		this.#uses.code = true;
-		return this.#get(STATE).#get(CI).#get(CODE)
-			.#i32(next * 4)
-			.#op(WASM.i32Add);
+		this.#push();
+		return this.#get(STATE).#get(this.#ci()).#savedpc(next);
+	}
+
+	// The address of an instruction, in a frame that's there
+	#savedpc(pc: number): this {
+		const { call, start } = this.#frame;
+		if (call) {
+			this.#get(this.#frameLocal('code'));
+		} else {
+			this.#uses.code = true;
+			this.#get(CODE);
+		}
+		return this.#i32((pc - start) * 4).#op(WASM.i32Add);
+	}
+
+	// The local with the frame's CallInfo, which for a function compiled in place is only there after #push
+	#ci(): number {
+		return this.#frame.call ? this.#frameLocal('ci') : CI;
+	}
+
+	#frameLocal(name: 'ci' | 'code' | 'constants'): number {
+		return this.#namedLocal(`${name}:${this.#frame.id}`, I32);
+	}
+
+	// The frames of the functions compiled in place around the code, the outermost first
+	#inlined(): Frame[] {
+		const frames: Frame[] = [];
+		for (let frame: Frame | undefined = this.#frame; frame?.call; frame = frame.call.parent) {
+			frames.unshift(frame);
+		}
+		return frames;
+	}
+
+	// Gives functions compiled in place the frames Lua would have for them, for code that may look at them
+	#push(): void {
+		const current = this.#frame;
+		for (const frame of this.#inlined()) {
+			const { call } = frame;
+			if (!call) {
+				continue;
+			}
+			this.#get(STATE);
+			this.#frame = call.parent;
+			this.#get(this.#ci());
+			this.#frame = frame;
+			this.#address(this.#slot(call.register)).#i32(call.pc + 1 - call.parent.start)
+				.#i32(call.results)
+				.#call('push')
+				.#set(this.#frameLocal('ci'));
+			this.#get(this.#frameLocal('ci')).#memory(WASM.i32Load, CI_SAVEDPC).#set(this.#frameLocal('code'));
+		}
+		this.#frame = current;
+	}
+
+	// Takes the frames #push made away again
+	#pop(): this {
+		if (this.#frame.call) {
+			this.#get(STATE).#get(CI).#memory(WASM.i32Store, L_CI);
+		}
+		return this;
 	}
 
 	#address(ref: Ref): this {
@@ -683,13 +953,30 @@ class FunctionCompiler {
 	}
 
 	#constant(index: number): Ref {
-		this.#uses.constants = true;
-		return { local: CONSTANTS, offset: index * SLOT };
+		this.#frame.constants = true;
+		return { local: this.#frame.call ? this.#frameLocal('constants') : CONSTANTS, offset: index * SLOT };
+	}
+
+	#constantValue(index: number): Constant | undefined {
+		return this.#frame.proto.constants[index];
 	}
 
 	// Gives the function to the interpreter, from the instruction at pc
 	#bail(pc: number): this {
-		return this.#i32(pc).#op(WASM.return);
+		const { call, start } = this.#frame;
+		this.#i32(pc - start);
+		if (!call) {
+			return this.#op(WASM.return);
+		}
+		this.#set(this.#namedLocal('leave:pc', I32));
+		if (!this.#context) {
+			this.#leaves.push([...this.#state]);
+			return this.#op(WASM.unreachable);
+		}
+		for (const [register, known] of (this.#states.get(call.leave) ?? []).entries()) {
+			this.#convert(register, this.#known(register), known);
+		}
+		return this.#br(this.#depth(this.#context, 'block', call.leave) + this.#nesting);
 	}
 
 	// The same when the i32 on the stack isn't zero
@@ -698,7 +985,9 @@ class FunctionCompiler {
 	}
 
 	#reloadBase(): this {
-		return this.#get(CI).#memory(WASM.i32Load, 0).#i32(SLOT)
+		return this.#pop().#forgetLookups().#get(CI)
+			.#memory(WASM.i32Load, 0)
+			.#i32(SLOT)
 			.#op(WASM.i32Add)
 			.#set(BASE);
 	}
@@ -709,8 +998,28 @@ class FunctionCompiler {
 		for (const local of this.#nodes.values()) {
 			this.#i32(0).#set(local);
 		}
-		return this.#reloadBase().#get(CI).#memory(WASM.i32Load, CI_TRAP)
-			.#bailIf(next);
+		this.#reloadBase().#get(CI).#memory(WASM.i32Load, CI_TRAP);
+		const frames = this.#inlined();
+		if (frames.length === 0) {
+			return this.#bailIf(next);
+		}
+		// giving this function to the interpreter makes the frames around it again, so what they ask for is kept in a local
+		const asked = this.#namedLocal('leave:asked', I32);
+		this.#traps(frames).#get(asked).#op(WASM.i32Or, WASM.if, VOID);
+		this.#get(asked).#traps(frames.slice(0, -1)).#set(asked)
+			.#bail(next);
+		return this.#op(WASM.end);
+	}
+
+	// Adds whether any of these frames asks for the interpreter to the i32 on the stack
+	#traps(frames: Frame[]): this {
+		const current = this.#frame;
+		for (const frame of frames) {
+			this.#frame = frame;
+			this.#get(this.#ci()).#memory(WASM.i32Load, CI_TRAP).#op(WASM.i32Or);
+		}
+		this.#frame = current;
+		return this;
 	}
 
 	// ---- registers
@@ -738,7 +1047,7 @@ class FunctionCompiler {
 
 	// Registers from 'first' up are free, or hold what a call left there
 	#forgetFrom(first: number): void {
-		for (let register = first; register < this.proto.maxstacksize; register++) {
+		for (let register = first; register < this.#size; register++) {
 			this.#state[register] = UNKNOWN;
 		}
 	}
@@ -837,7 +1146,11 @@ class FunctionCompiler {
 
 	// Leaves whether a value is of one type
 	#isType(source: Source, type: number): this {
-		return this.#pushTag(source).#i32(TAGS.get(type) ?? 0).#op(WASM.i32Eq);
+		return this.#isTag(source, TAGS.get(type) ?? 0);
+	}
+
+	#isTag(source: Source, tag: number): this {
+		return this.#pushTag(source).#i32(tag).#op(WASM.i32Eq);
 	}
 
 	// Narrows what's known of a register, where the code goes on only when it holds one of 'mask'
@@ -949,7 +1262,7 @@ class FunctionCompiler {
 
 	// What a block can expect of a state it's entered with
 	#entering(block: number, state: State): State {
-		return Array.from({ length: this.proto.maxstacksize }, (_, register) => {
+		return Array.from({ length: this.#size }, (_, register) => {
 			if (!this.#live.get(block)?.has(register) || this.#captured.has(register)) {
 				return UNKNOWN;
 			}
@@ -1021,7 +1334,10 @@ class FunctionCompiler {
 		}
 		this.#state = [...state];
 		this.#nodes = new Map(this.#inherited.get(id));
+		this.#frame = block.frame;
+		this.#leaves = [];
 		for (const pc of block.body) {
+			this.#pc = pc;
 			if (!this.#instruction(pc)) {
 				return { kind: 'none' };
 			}
@@ -1053,7 +1369,7 @@ class FunctionCompiler {
 		for (;;) {
 			let id = pending.shift();
 			// a loop compiled code doesn't get to, but the interpreter may
-			id ??= this.#loops.keys().find(header => !this.#states.has(header));
+			id ??= this.#loops.keys().find(header => !this.#states.has(header) && this.#isEntered(header));
 			if (id === undefined) {
 				return successors;
 			}
@@ -1062,14 +1378,18 @@ class FunctionCompiler {
 			}
 			this.#startBody();
 			const exit = this.#run(id);
-			let edges: Edge[] = [];
+			const leave = this.#blocks[id]?.frame.call?.leave ?? 0;
+			const edges: Edge[] = this.#leaves.map((state) => {
+				return { to: leave, state, nodes: new Map() };
+			});
 			if (exit.kind === 'jump') {
-				edges = [exit.edge];
+				edges.push(exit.edge);
 			} else if (exit.kind === 'branch') {
-				edges = [exit.taken, exit.fall];
+				edges.push(exit.taken, exit.fall);
 			}
 			successors.set(id, edges.map(edge => edge.to));
 			for (const { to, state, action } of edges) {
+				this.#frame = this.#blocks[id]?.frame ?? this.#root;
 				this.#state = state;
 				action?.();
 				if (this.#merge(to, this.#entering(to, this.#state)) && !pending.includes(to)) {
@@ -1104,7 +1424,9 @@ class FunctionCompiler {
 			this.#tree(outer, context);
 			return;
 		}
+		this.#enter(block, context);
 		this.#resume(block, context);
+		this.#enter(block, context);
 		const exit = this.#run(block);
 		if (exit.kind === 'jump') {
 			this.#follow(block, exit.edge, context);
@@ -1117,7 +1439,15 @@ class FunctionCompiler {
 		}
 	}
 
+	// Sets what #bail needs to know of where the code is
+	#enter(block: number, context: Context[]): void {
+		this.#frame = this.#blocks[block]?.frame ?? this.#root;
+		this.#context = context;
+		this.#nesting = 0;
+	}
+
 	#follow(from: number, edge: Edge, context: Context[]): void {
+		this.#enter(from, context);
 		this.#state = edge.state;
 		edge.action?.();
 		for (const [register, known] of (this.#states.get(edge.to) ?? []).entries()) {
@@ -1136,19 +1466,29 @@ class FunctionCompiler {
 			this.#tree(to, context);
 			return;
 		}
-		const kind = backward ? 'loop' : 'block';
-		const index = context.findLastIndex(entry => entry.kind === kind && entry.block === to);
+		this.#br(this.#depth(context, backward ? 'loop' : 'block', to));
+	}
+
+	// How many wasm blocks out the one for a block is
+	#depth(context: Context[], kind: 'loop' | 'block', block: number): number {
+		const index = context.findLastIndex(entry => entry.kind === kind && entry.block === block);
 		if (index === -1) {
-			throw new Error(`no enclosing ${kind} for block ${to}`);
+			throw new Error(`no enclosing ${kind} for block ${block}`);
 		}
-		this.#br(context.length - 1 - index);
+		return context.length - 1 - index;
 	}
 
 	// ---- entering from the interpreter, in a loop
 
 	// The headers of the loops directly in the one that starts with a block, or the outermost ones for the entry
 	#innerLoops(block: number): number[] {
-		return block === this.#entry ? this.#outer : this.#loops.get(block)?.inner ?? [];
+		const inner = block === this.#entry ? this.#outer : this.#loops.get(block)?.inner ?? [];
+		return inner.filter(header => this.#isEntered(header));
+	}
+
+	// The interpreter runs no loops of functions compiled in place
+	#isEntered(header: number): boolean {
+		return !this.#blocks[header]?.frame.call;
 	}
 
 	// The pcs a loop, and those in it, start at
@@ -1207,8 +1547,15 @@ class FunctionCompiler {
 		return { to, state: [...this.#state], action, nodes: new Map(this.#nodes) };
 	}
 
-	#exit({ term }: Block): Exit {
+	#exit({ term, frame }: Block): Exit {
 		switch (term.kind) {
+			case 'inline': {
+				return this.#enterInline(term.pc, term.callee, term.inlined, term.called);
+			}
+			case 'leave': {
+				this.#leaveInline(term.callee);
+				return { kind: 'jump', edge: this.#edge(term.to) };
+			}
 			case 'goto': {
 				return { kind: 'jump', edge: this.#edge(term.to) };
 			}
@@ -1231,10 +1578,94 @@ class FunctionCompiler {
 				return { kind: 'branch', taken: again, fall: this.#edge(term.exit) };
 			}
 			default: {
+				if (frame.call) {
+					return this.#returnInline(term.pc, frame.call);
+				}
 				this.#return(term.pc);
 				return { kind: 'none' };
 			}
 		}
+	}
+
+	// ---- calls compiled in place
+
+	// Checks a call is to the function compiled in place, with nothing to keep it from running there
+	#enterInline(pc: number, callee: Frame, inlined: number, called: number): Exit {
+		const { call, proto } = callee;
+		const { a, b } = decode(this.#code[pc] ?? 0);
+		const fn = { register: a };
+		this.#isTag(fn, TAG_LUA_FUNCTION).#op(WASM.if, I32);
+		this.#pushPointer(fn).#memory(WASM.i32Load, CL_P).#set(POINTER);
+		this.#get(POINTER).#memory(WASM.i32Load, P_COMPILED).#i32(call?.slot ?? 0)
+			.#op(WASM.i32Eq);
+		if (!this.#frame.call) {
+			// as for any call, hooks, a deep stack and a full one are the interpreter's. What's compiled in place in the
+			// function needs no more than this allows for
+			this.#get(STATE).#memory(WASM.i32Load, L_HOOKMASK).#op(WASM.i32Eqz, WASM.i32And);
+			this.#get(STATE).#memory(WASM.i32Load, L_DEPTH).#i32(MAX_DEPTH)
+				.#op(WASM.i32LtS, WASM.i32And);
+			this.#i32(this.#size * SLOT).#get(STATE).#memory(WASM.i32Load, L_STACK_LAST)
+				.#get(BASE)
+				.#op(WASM.i32Sub, WASM.i32LtS, WASM.i32And);
+		}
+		this.#op(WASM.else).#i32(0).#op(WASM.end);
+		const taken = this.#edge(inlined, () => {
+			if (callee.constants) {
+				this.#frame = callee;
+				this.#get(POINTER).#memory(WASM.i32Load, P_K).#set(this.#frameLocal('constants'));
+				this.#frame = call?.parent ?? this.#root;
+			}
+			for (let register = a + b; register <= a + proto.numparams; register++) {
+				this.#setTag(register, NIL);
+			}
+		});
+		return { kind: 'branch', taken, fall: this.#edge(called) };
+	}
+
+	// Has the interpreter finish a function compiled in place, from the instruction whose index #bail left
+	#leaveInline(callee: Frame): void {
+		const { call } = callee;
+		if (!call) {
+			return;
+		}
+		const frame = this.#frame;
+		this.#frame = callee;
+		this.#push();
+		this.#get(STATE).#get(this.#ci()).#get(this.#namedLocal('leave:pc', I32))
+			.#call('leave');
+		this.#frame = frame;
+		if (!frame.call) {
+			this.#i32(0).#set(this.#namedLocal('leave:asked', I32));
+		}
+		this.#afterCall(call.pc + 1, call.register);
+	}
+
+	#returnInline(pc: number, { register, results, next }: NonNullable<Frame['call']>): Exit {
+		const i = decode(this.#code[pc] ?? 0);
+		if (i.op === OP.TAILCALL && !this.#libraryTailCall(pc, i)) {
+			this.#bail(pc);
+			return { kind: 'none' };
+		}
+		if (i.op === OP.RETURN && i.k) {
+			// with a variable to close, as a generic for loop may have, the return is the interpreter's
+			this.#address(this.#slot(register)).#get(STATE).#memory(WASM.i32Load, L_TBCLIST)
+				.#op(WASM.i32LtU)
+				.#bailIf(pc);
+		}
+		let count = i.b - 1;
+		if (i.op !== OP.RETURN) {
+			count = i.op === OP.RETURN0 ? 0 : 1;
+		}
+		return { kind: 'jump', edge: this.#edge(next, () => {
+			for (let nth = 0; nth < results; nth++) {
+				if (nth < count) {
+					this.#move(register + nth, i.a + nth);
+				} else {
+					this.#setTag(register + nth, NIL);
+				}
+			}
+			this.#forgetFrom(register + results);
+		}) };
 	}
 
 	#test(pc: number, taken: number, fall: number): Exit {
@@ -1352,7 +1783,7 @@ class FunctionCompiler {
 
 	// Leaves R[A] == K[B], raw, as constants have no metamethods
 	#equalsConstant(i: Instruction): void {
-		const constant = this.proto.constants[i.b];
+		const constant = this.#constantValue(i.b);
 		const left = { register: i.a };
 		this.#cache(i.a);
 		const mask = this.#mask(left);
@@ -1437,15 +1868,15 @@ class FunctionCompiler {
 
 	#return(pc: number): void {
 		const i = decode(this.#code[pc] ?? 0);
-		if (i.op === OP.TAILCALL) {
+		// a return hook is the interpreter's to run
+		this.#get(STATE).#memory(WASM.i32Load, L_HOOKMASK).#bailIf(pc);
+		if (i.op === OP.TAILCALL && !this.#libraryTailCall(pc, i)) {
 			this.#helper(pc + 1).#address(this.#slot(i.a)).#i32(i.b)
 				.#i32(i.c)
 				.#i32(i.k ? 1 : 0);
 			this.#call('tailcall').#op(WASM.return);
 			return;
 		}
-		// a return hook is the interpreter's to run
-		this.#get(STATE).#memory(WASM.i32Load, L_HOOKMASK).#bailIf(pc);
 		// as OP_RETURN's operands: one more than the number of values, how to find the frame of a vararg function, and
 		// whether there are variables to close
 		let [count, varargs, close] = [i.b, i.c, i.k];
@@ -1686,13 +2117,7 @@ class FunctionCompiler {
 				return true;
 			}
 			case OP.SELF: {
-				this.#move(i.a + 1, i.b);
-				// the original register, so that errors name the variable
-				this.#helper(next).#address(ra).#address(this.#slot(i.b))
-					.#pushPointer(this.#constant(i.c));
-				this.#call('getfield').#afterCode(next);
-				this.#forgetCaptured();
-				this.#know(i.a, ANY, false);
+				this.#self(next, i);
 				return true;
 			}
 			case OP.ADDI: {
@@ -1751,13 +2176,10 @@ class FunctionCompiler {
 				return true;
 			}
 			case OP.CALL: {
-				if (i.b === 3 && i.c === 2 && this.#byteCall(pc, i.a)) {
-					this.#get(STATE).#address(ra).#call('byte')
-						.#set(AUX);
-					this.#get(AUX).#i32(0).#op(WASM.i32LtS)
-						.#bailIf(pc);
+				if (i.c === 2 && this.#libraryCall(pc, i.a, i.b - 1)) {
+					this.#forgetFrom(i.a + 1);
+				} else if (i.c === 1 && i.b === 3 && this.#append(pc, i.a)) {
 					this.#forgetFrom(i.a);
-					this.#setNumber(i.a, INT, () => this.#get(AUX).#op(WASM.i64ExtendI32U));
 				} else if (i.b === 0) {
 					this.#helper(next).#address(ra).#i32(i.b)
 						.#i32(i.c - 1)
@@ -1774,15 +2196,15 @@ class FunctionCompiler {
 				return true;
 			}
 			case OP.TFORCALL: {
-				this.#helper(next).#address(ra).#i32(i.c)
-					.#call('tforcall');
-				this.#afterCall(next, i.a + 3);
+				this.#forCall(next, i.a, i.c);
 				return true;
 			}
 			case OP.SETLIST: {
 				this.#helper(next).#address(ra).#i32(vb)
 					.#i32(vc)
-					.#call('setlist');
+					.#call('setlist')
+					.#pop()
+					.#forgetLookups();
 				return true;
 			}
 			case OP.CLOSURE: {
@@ -1813,13 +2235,120 @@ class FunctionCompiler {
 		}
 	}
 
+	#lookup(name: string): Lookup {
+		const [object, metatable, node] = ['object', 'metatable', 'node'].map(part => this.#namedLocal(`${part}:${name}`, I32)) as [number, number, number];
+		return { object, metatable, node };
+	}
+
+	// The locals for a lookup in a loop, which probably finds the same again
+	#remember(name: string): Lookup {
+		this.#lookups.add(name);
+		return this.#lookup(name);
+	}
+
+	#forgetLookups(names: Iterable<string> = this.#lookups): this {
+		for (const name of names) {
+			const { object, metatable } = this.#lookup(name);
+			this.#i32(0).#set(object).#i32(0)
+				.#set(metatable);
+		}
+		return this;
+	}
+
+	// R[A+1] := R[B]; R[A] := R[B][K[C]], a method: what the loop found before for the object or its class, or by a helper
+	#self(next: number, i: Instruction): void {
+		const method = this.#stringConstant(i.c);
+		this.#move(i.a + 1, i.b);
+		if (!this.#looped.has(next - 1) || !this.#isCalledInPlace(i.a, next)) {
+			this.#getMethod(next, i);
+			this.#forgetCaptured();
+			this.#know(i.a, ANY, false);
+			return;
+		}
+		const object = { register: i.b };
+		const cache = this.#remember(`${i.b}:${method}`);
+		const name = this.#namedLocal('self:name', I32);
+		// out of these blocks: done, without an answer, with the method's node, and with a metatable in AUX
+		this.#op(WASM.block, VOID, WASM.block, VOID, WASM.block, VOID, WASM.block, VOID);
+		this.#pushPointer(this.#constant(i.c)).#set(name);
+		if (method === 'byte' && (this.#mask(object) & (SHORT | LONG)) !== 0) {
+			this.#pushTag(object).#i32(0x0F).#op(WASM.i32And)
+				.#i32(4)
+				.#op(WASM.i32Eq, WASM.if, VOID);
+			this.#get(STATE).#memory(WASM.i32Load, L_GLOBAL).#memory(WASM.i32Load, G_STRING_META)
+				.#set(AUX);
+			this.#i32(0).#set(cache.object).#br(1)
+				.#op(WASM.end);
+		}
+		if (this.#mask(object) !== TABLE) {
+			this.#isType(object, TABLE).#op(WASM.i32Eqz).#brIf(2);
+		}
+		this.#pushPointer(object).#set(POINTER);
+		this.#get(cache.node).#set(NODE).#get(POINTER)
+			.#get(cache.object)
+			.#op(WASM.i32Eq)
+			.#brIf(1);
+		this.#get(POINTER).#set(cache.object);
+		// a method of the object's own isn't its class's
+		this.#op(WASM.block, VOID);
+		this.#findNode(POINTER, name);
+		this.#get(NODE).#memory(WASM.i32Load8U, TAG).#i32(0x0F)
+			.#op(WASM.i32And, WASM.i32Eqz)
+			.#brIf(0);
+		this.#get(NODE).#set(cache.node).#i32(0)
+			.#set(cache.metatable)
+			.#br(2)
+			.#op(WASM.end);
+		this.#get(POINTER).#memory(WASM.i32Load, T_METATABLE).#set(AUX)
+			.#op(WASM.end);
+		this.#get(AUX).#op(WASM.i32Eqz).#brIf(1);
+		this.#get(cache.node).#set(NODE).#get(AUX)
+			.#get(cache.metatable)
+			.#op(WASM.i32Eq)
+			.#brIf(0);
+		this.#get(STATE).#get(AUX).#get(name)
+			.#call('method')
+			.#set(NODE);
+		this.#get(NODE).#op(WASM.i32Eqz).#brIf(1);
+		this.#get(NODE).#set(cache.node).#get(AUX)
+			.#set(cache.metatable)
+			.#op(WASM.end);
+		this.#checkNode();
+		this.#writeAny(i.a, { local: NODE, offset: 0 }, SCRATCH_TAG);
+		this.#br(1).#op(WASM.end);
+		this.#getMethod(next, i);
+		this.#reload(i.a);
+		this.#op(WASM.end);
+		this.#forgetCaptured();
+		this.#know(i.a, ANY, true);
+	}
+
+	// Whether the call of a method has no call when compiled. After a real one, what a loop found has to be looked up again
+	#isCalledInPlace(register: number, next: number): boolean {
+		const { start, proto } = this.#frame;
+		for (let pc = next; pc < start + proto.code.length; pc++) {
+			const { op, a, b } = decode(this.#code[pc] ?? 0);
+			if (a === register && (op === OP.CALL || op === OP.TAILCALL)) {
+				return this.#placed.has(pc) || LIBRARY.get(this.#libraryName(pc))?.includes(b - 1) === true;
+			}
+		}
+		return false;
+	}
+
+	#getMethod(next: number, i: Instruction): void {
+		// the original register, so that errors name the variable
+		this.#helper(next).#address(this.#slot(i.a)).#address(this.#slot(i.b))
+			.#pushPointer(this.#constant(i.c));
+		this.#call('getfield').#afterCode(next);
+	}
+
 	#registerArith(pc: number, i: Instruction): boolean {
 		const left = { register: i.b };
 		if (ARITH[i.op]) {
 			return this.#arith(pc, i.a, i.op, left, { register: i.c });
 		}
 		const op = ARITH_K[i.op];
-		const constant = this.proto.constants[i.c];
+		const constant = this.#constantValue(i.c);
 		if (op !== undefined && constant?.type === 'integer') {
 			return this.#arith(pc, i.a, op, left, { int: constant.value, float: Number(constant.value) });
 		}
@@ -1831,25 +2360,13 @@ class FunctionCompiler {
 		return false;
 	}
 
-	// The name is just a hint. The helper checks the actual function before reading a byte.
-	#byteCall(pc: number, register: number): boolean {
-		for (let at = pc - 1; at >= Math.max(0, pc - 3); at--) {
-			const { op, a, c } = decode(this.#code[at] ?? 0);
-			if (a === register) {
-				const key = this.proto.constants[c];
-				return (op === OP.GETFIELD || op === OP.SELF) && key?.type === 'string' && key.value === 'byte';
-			}
-		}
-		return false;
-	}
-
 	// Calls a compiled Lua function from here when nothing is in the way, as V8 can then inline small ones, and leaves
 	// anything else to the helper, which does the same as this in C
 	#callFunction(next: number, to: number, count: number, results: number): void {
 		const ra = this.#slot(to);
 		const frame = this.#namedLocal('call:frame', I32);
 		const depth = this.#namedLocal('call:depth', I32);
-		this.#uses.code = true;
+		this.#push();
 		this.#op(WASM.block, VOID, WASM.block, VOID, WASM.block, VOID);
 		this.#get(ra.local).#memory(WASM.i32Load8U, ra.offset + TAG).#i32(TAG_LUA_FUNCTION)
 			.#op(WASM.i32Ne)
@@ -1860,7 +2377,7 @@ class FunctionCompiler {
 			.#get(AUX)
 			.#op(WASM.i32Eqz)
 			.#brIf(0);
-		this.#get(CI).#memory(WASM.i32Load, CI_NEXT).#set(frame)
+		this.#get(this.#ci()).#memory(WASM.i32Load, CI_NEXT).#set(frame)
 			.#get(frame)
 			.#op(WASM.i32Eqz)
 			.#brIf(0);
@@ -1886,9 +2403,7 @@ class FunctionCompiler {
 			.#brIf(0);
 
 		this.#get(STATE).#get(NEXT).#memory(WASM.i32Store, L_TOP);
-		this.#get(CI).#get(CODE).#i32(next * 4)
-			.#op(WASM.i32Add)
-			.#memory(WASM.i32Store, CI_SAVEDPC);
+		this.#get(this.#ci()).#savedpc(next).#memory(WASM.i32Store, CI_SAVEDPC);
 		this.#get(frame).#address(ra).#memory(WASM.i32Store, 0);
 		this.#get(frame).#address({ local: ra.local, offset: ra.offset + SLOT }).#get(NODE)
 			.#op(WASM.i32Add)
@@ -1915,7 +2430,9 @@ class FunctionCompiler {
 			.#br(2)
 			.#op(WASM.end);
 
-		this.#helper(next).#address(ra).#i32(count)
+		this.#get(STATE).#get(this.#ci()).#savedpc(next)
+			.#address(ra)
+			.#i32(count)
 			.#i32(results)
 			.#call('call')
 			.#set(AUX)
@@ -1929,18 +2446,353 @@ class FunctionCompiler {
 	}
 
 	// After a call: a yield, or a Lua function for the interpreter to start, leaves compiled code
+	/**
+	 * Does what a library function called with 'count' arguments would, for the types of argument it mostly has. The
+	 * interpreter makes any other call, so what's known of the result's type holds.
+	 */
+	#libraryCall(pc: number, to: number, count: number, tail = false): boolean {
+		const name = this.#libraryName(pc);
+		if (!LIBRARY.get(name)?.includes(count)) {
+			return false;
+		}
+		const [first, second] = [{ register: to + 1 }, { register: to + 2 }];
+		const functionName = name.split('.').at(-1) ?? '';
+		this.#checkLibrary(pc, to, count, functionName);
+		switch (functionName) {
+			case 'type': {
+				this.#pushTag(first).#i32(0x0F).#op(WASM.i32And)
+					.#i32(4)
+					.#op(WASM.i32Mul);
+				this.#memory(WASM.i32Load, this.module.constant('at_typenames')).#op(WASM.i64ExtendI32U).#set(INT_X);
+				this.#i32(TAGS.get(SHORT) ?? 0).#set(SCRATCH_TAG);
+				this.#writeBits(to, INT_X, SCRATCH_TAG);
+				this.#know(to, SHORT, true);
+				break;
+			}
+			case 'setmetatable': {
+				this.#setMetatable(pc, to, tail);
+				break;
+			}
+			case 'byte': {
+				this.#byteAt(pc, to, first, count === 2 ? second : undefined);
+				break;
+			}
+			case 'floor':
+			case 'ceil': {
+				this.#round(pc, to, first, functionName === 'floor' ? WASM.f64Floor : WASM.f64Ceil);
+				break;
+			}
+			case 'sqrt': {
+				this.#toFloat(pc, first, FLOAT_X);
+				this.#setNumber(to, FLOAT, () => this.#get(FLOAT_X).#op(WASM.f64Sqrt));
+				break;
+			}
+			case 'abs': {
+				this.#absolute(pc, to, first);
+				break;
+			}
+			default: {
+				this.#extreme(pc, to, first, second, functionName === 'max');
+			}
+		}
+		return true;
+	}
+
+	#libraryName(pc: number): string {
+		const { node, proto, start } = this.#frame;
+		return libraryName(node, decode(proto.code[pc - start] ?? 0).a, pc - start) ?? '';
+	}
+
+	// Has the interpreter make a call unless it's to a library function, and the arguments in locals
+	#checkLibrary(pc: number, to: number, count: number, name: string): void {
+		const fn = { register: to };
+		for (let register = to; register <= to + count; register++) {
+			this.#cache(register);
+		}
+		this.#isTag(fn, TAG_C_FUNCTION).#pushPointer(fn).#i32(this.module.constant(`at_${name}`));
+		this.#op(WASM.i32Eq, WASM.i32And, WASM.i32Eqz).#bailIf(pc);
+	}
+
+	// table.insert(t, v), as t[#t + 1] = v
+	#append(pc: number, to: number): boolean {
+		if (this.#libraryName(pc) !== 'table.insert') {
+			return false;
+		}
+		const [size, table, value] = [{ register: to }, { register: to + 1 }, { register: to + 2 }];
+		this.#checkLibrary(pc, to, 2, 'insert');
+		this.#require(pc, table, TABLE);
+		this.#pushPointer(table).#memory(WASM.i32Load, T_METATABLE).#bailIf(pc);
+		this.#know(to + 1, TABLE, true);
+		this.#length(pc, { ...decode(this.#code[pc] ?? 0), a: to, b: to + 1 });
+		// a table without a metatable has an integer for its length
+		this.#setNumber(to, INT, () => this.#pushBits(size).#i64(1n).#op(WASM.i64Add));
+		this.#indexFrom(size);
+		this.#setIndex(pc, table, value, () => this.#pushAddress(size).#pushAddress(value).#call('settable'));
+		return true;
+	}
+
+	// The same for a tail call, whose result the function then returns
+	#libraryTailCall(pc: number, { a, b, c, k }: Instruction): boolean {
+		return !k && c === 0 && b > 0 && this.#libraryCall(pc, a, b - 1, true);
+	}
+
+	// Gives a table without a metatable one that's known to have no __gc, or has setmetatable do it
+	#setMetatable(pc: number, to: number, tail: boolean): void {
+		const [first, second] = [{ register: to + 1 }, { register: to + 2 }];
+		const orCall = () => (tail ? this.#bailIf(pc) : this.#brIf(0));
+		if (!tail) {
+			this.#op(WASM.block, VOID, WASM.block, VOID);
+		}
+		for (const source of [first, second]) {
+			if (this.#mask(source) === TABLE) {
+				continue;
+			}
+
+			this.#isType(source, TABLE).#op(WASM.i32Eqz);
+			orCall();
+		}
+		this.#pushPointer(first).#set(POINTER).#get(POINTER)
+			.#memory(WASM.i32Load, T_METATABLE);
+		orCall();
+		this.#get(POINTER).#memory(WASM.i32Load8U, MARKED).#i32(BLACK)
+			.#op(WASM.i32And);
+		orCall();
+		this.#pushPointer(second).#set(AUX).#get(AUX)
+			.#memory(WASM.i32Load8U, T_FLAGS);
+		this.#i32(NO_GC).#op(WASM.i32And, WASM.i32Eqz);
+		orCall();
+		this.#get(POINTER).#get(AUX).#memory(WASM.i32Store, T_METATABLE);
+		this.#pushBits(first).#set(INT_X).#i32(TAGS.get(TABLE) ?? 0)
+			.#set(SCRATCH_TAG);
+		this.#writeBits(to, INT_X, SCRATCH_TAG);
+		if (!tail) {
+			this.#br(1).#op(WASM.end);
+			this.#helper(pc + 1).#address(this.#slot(to)).#i32(3)
+				.#i32(1)
+				.#call('call');
+			this.#afterCall(pc + 1, to);
+			this.#reload(to);
+			this.#op(WASM.end);
+		}
+		this.#know(to, TABLE, true);
+	}
+
+	// Writes 8 bytes and a tag, both in locals, to a register
+	#writeBits(register: number, bits: number, tag: number): void {
+		if (!this.#captured.has(register)) {
+			this.#get(bits).#set(this.#local(register, I64)).#get(tag)
+				.#set(this.#local(register, I32));
+		}
+		this.#get(BASE).#get(bits).#memory(WASM.i64Store, register * SLOT);
+		this.#get(BASE).#get(tag).#memory(WASM.i32Store8, (register * SLOT) + TAG);
+	}
+
+	// Has the interpreter go on from pc unless a register holds one of the types in 'mask', each with a tag of its own
+	#require(pc: number, source: { register: number; }, type: number): void {
+		if (this.#mask(source) !== type) {
+			this.#isType(source, type).#op(WASM.i32Eqz).#bailIf(pc);
+		}
+	}
+
+	// Has a register's number in a float local, when that's exact
+	#toFloat(pc: number, source: { register: number; }, local: number): void {
+		const mask = this.#mask(source);
+		if (mask !== FLOAT) {
+			this.#isType(source, INT).#op(WASM.if, VOID);
+			this.#pushBits(source).#i64(1n << 53n).#op(WASM.i64Add)
+				.#i64((1n << 54n) + 1n)
+				.#op(WASM.i64LtU, WASM.i32Eqz)
+				.#bailIf(pc);
+			this.#pushBits(source).#op(WASM.f64ConvertI64S).#set(local)
+				.#op(WASM.else);
+			this.#require(pc, source, FLOAT);
+		}
+		if (mask !== INT) {
+			this.#pushFloat(source.register).#set(local);
+		}
+		if (mask !== FLOAT) {
+			this.#op(WASM.end);
+		}
+	}
+
+	#round(pc: number, to: number, source: { register: number; }, op: number): void {
+		const mask = this.#mask(source);
+		if (mask === INT) {
+			this.#move(to, source.register);
+			return;
+		}
+		if (mask !== FLOAT) {
+			this.#isType(source, INT).#op(WASM.if, VOID).#pushBits(source)
+				.#set(INT_X)
+				.#op(WASM.else);
+			this.#require(pc, source, FLOAT);
+		}
+		// one too large for an integer stays a float
+		this.#pushFloat(source.register).#op(op).#set(FLOAT_X);
+		this.#get(FLOAT_X).#f64(-(2 ** 63)).#op(WASM.f64Ge)
+			.#get(FLOAT_X)
+			.#f64(2 ** 63)
+			.#op(WASM.f64Lt, WASM.i32And, WASM.i32Eqz)
+			.#bailIf(pc);
+		this.#get(FLOAT_X).#op(WASM.i64TruncF64S).#set(INT_X);
+		if (mask !== FLOAT) {
+			this.#op(WASM.end);
+		}
+		this.#setNumber(to, INT, () => this.#get(INT_X));
+	}
+
+	#absolute(pc: number, to: number, source: { register: number; }): void {
+		const mask = this.#mask(source);
+		if (mask === FLOAT) {
+			this.#setNumber(to, FLOAT, () => this.#pushFloat(source.register).#op(WASM.f64Abs));
+			return;
+		}
+		const positive = () => this.#i64(0n).#pushBits(source).#op(WASM.i64Sub)
+			.#pushBits(source)
+			.#pushBits(source)
+			.#i64(0n)
+			.#op(WASM.i64LtS, WASM.select);
+		if (mask === INT) {
+			this.#setNumber(to, INT, positive);
+			return;
+		}
+		this.#isType(source, INT).#op(WASM.if, VOID);
+		positive().#set(INT_X).#op(WASM.else);
+		this.#require(pc, source, FLOAT);
+		// without the sign bit
+		this.#pushBits(source).#i64((1n << 63n) - 1n).#op(WASM.i64And)
+			.#set(INT_X)
+			.#op(WASM.end);
+		this.#pushTag(source).#set(SCRATCH_TAG);
+		this.#writeBits(to, INT_X, SCRATCH_TAG);
+		this.#know(to, INT | FLOAT, true);
+	}
+
+	// The larger or smaller of two numbers: the second only when it's more so, as with NaN and 1 and 1.0 that matters
+	#extreme(pc: number, to: number, first: { register: number; }, second: { register: number; }, larger: boolean): void {
+		const [left, right] = larger ? [first, second] : [second, first];
+		const [leftMask, rightMask] = [this.#mask(left), this.#mask(right)];
+		const ints = () => this.#pushBits(left).#pushBits(right).#op(WASM.i64LtS);
+		if (leftMask === INT && rightMask === INT) {
+			this.#setNumber(to, INT, () => {
+				this.#pushBits(second).#pushBits(first);
+				ints().#op(WASM.select);
+			});
+			return;
+		}
+		if ((leftMask & rightMask & INT) !== 0) {
+			this.#isType(left, INT).#isType(right, INT).#op(WASM.i32And, WASM.if, VOID);
+			ints().#set(AUX).#op(WASM.else);
+		}
+		this.#toFloat(pc, left, FLOAT_X);
+		this.#toFloat(pc, right, FLOAT_Y);
+		this.#get(FLOAT_X).#get(FLOAT_Y).#op(WASM.f64Lt)
+			.#set(AUX);
+		if ((leftMask & rightMask & INT) !== 0) {
+			this.#op(WASM.end);
+		}
+		if (leftMask === FLOAT && rightMask === FLOAT) {
+			this.#setNumber(to, FLOAT, () => this.#pushFloat(second.register).#pushFloat(first.register).#get(AUX)
+				.#op(WASM.select));
+			return;
+		}
+		this.#pushTag(second).#pushTag(first).#get(AUX)
+			.#op(WASM.select)
+			.#set(SCRATCH_TAG);
+		this.#pushBits(second).#pushBits(first).#get(AUX)
+			.#op(WASM.select)
+			.#set(INT_X);
+		this.#writeBits(to, INT_X, SCRATCH_TAG);
+		this.#know(to, INT | FLOAT, true);
+	}
+
+	// The byte of a string at an index, or its first
+	#byteAt(pc: number, to: number, text: { register: number; }, index?: { register: number; }): void {
+		const [length, bytes] = [AUX, NEXT];
+		this.#pushTag(text).#i32(0x0F).#op(WASM.i32And)
+			.#i32(4)
+			.#op(WASM.i32Ne)
+			.#bailIf(pc);
+		if (index) {
+			this.#require(pc, index, INT);
+		}
+		this.#pushPointer(text).#set(POINTER);
+		const short = () => this.#i32(-1).#get(POINTER).#memory(WASM.i32Load8S, TS_SHRLEN)
+			.#op(WASM.i32LtS);
+		this.#get(POINTER).#memory(WASM.i32Load8S, TS_SHRLEN).#get(POINTER)
+			.#memory(WASM.i32Load, TS_LNGLEN);
+		short().#op(WASM.select).#set(length);
+		this.#get(POINTER).#i32(TS_CONTENTS).#op(WASM.i32Add)
+			.#get(POINTER)
+			.#memory(WASM.i32Load, TS_CONTENTS);
+		short().#op(WASM.select).#set(bytes);
+		if (index) {
+			// a negative one counts from the end
+			this.#pushBits(index).#get(length).#op(WASM.i64ExtendI32U, WASM.i64Add)
+				.#pushBits(index)
+				.#i64(1n)
+				.#op(WASM.i64Sub);
+			this.#pushBits(index).#i64(0n).#op(WASM.i64LtS, WASM.select)
+				.#set(INT_X);
+		} else {
+			this.#i64(0n).#set(INT_X);
+		}
+		this.#get(INT_X).#get(length).#op(WASM.i64ExtendI32U, WASM.i64LtU, WASM.i32Eqz)
+			.#bailIf(pc);
+		this.#setNumber(to, INT, () => this.#get(bytes).#get(INT_X).#op(WASM.i32WrapI64, WASM.i32Add)
+			.#memory(WASM.i32Load8U, 0)
+			.#op(WASM.i64ExtendI32U));
+	}
+
+	// Steps a generic for loop: over an array with ipairs or pairs from here, or by the helper
+	#forCall(next: number, first: number, count: number): void {
+		const [iterator, table, control, value] = [{ register: first }, { register: first + 1 }, { register: first + 3 }, first + 4];
+		for (const { register } of [iterator, table, control]) {
+			this.#cache(register);
+		}
+		this.#op(WASM.block, VOID, WASM.block, VOID);
+		this.#isTag(iterator, TAG_C_FUNCTION).#op(WASM.i32Eqz).#brIf(0);
+		// next goes from one element to the next as ipairs does, while there is one
+		this.#pushPointer(iterator).#i32(this.module.constant('at_ipairs')).#op(WASM.i32Ne)
+			.#pushPointer(iterator)
+			.#i32(this.module.constant('at_next'))
+			.#op(WASM.i32Ne, WASM.i32And)
+			.#brIf(0);
+		this.#isType(control, INT).#op(WASM.i32Eqz).#brIf(0);
+		this.#pushBits(control).#set(INT_X);
+		this.#checkArray(table);
+		this.#tagAddress().#memory(WASM.i32Load8U, 4).#set(SCRATCH_TAG);
+		this.#get(SCRATCH_TAG).#i32(0x0F).#op(WASM.i32And, WASM.i32Eqz)
+			.#brIf(0);
+		this.#valueAddress().#set(AUX);
+		this.#writeAny(value, { local: AUX, offset: 0 }, SCRATCH_TAG);
+		this.#writeNumber(control.register, INT, () => this.#get(INT_X).#i64(1n).#op(WASM.i64Add), ANY);
+		for (let nth = 2; nth < count; nth++) {
+			this.#storeTag(control.register + nth, TAGS.get(NIL) ?? 0);
+		}
+		this.#br(1).#op(WASM.end);
+		this.#helper(next).#address(this.#slot(first)).#i32(count)
+			.#call('tforcall');
+		this.#afterCall(next, control.register);
+		this.#reload(control.register);
+		this.#reload(value);
+		this.#op(WASM.end);
+		this.#know(control.register, ANY, true);
+		this.#know(value, ANY, true);
+	}
+
 	#afterCall(next: number, results: number): void {
 		this.#set(AUX).#get(AUX).#i32(0)
 			.#op(WASM.i32LtS, WASM.if, VOID)
 			.#get(AUX)
 			.#op(WASM.return, WASM.end);
+		this.#forgetFrom(results);
 		this.#afterCode(next);
 		this.#forgetCaptured();
-		this.#forgetFrom(results);
 	}
 
 	#loadConstant(register: number, index: number): void {
-		const constant = this.proto.constants[index];
+		const constant = this.#constantValue(index);
 		if (constant?.type === 'integer') {
 			this.#setNumber(register, INT, () => this.#i64(constant.value), constant.value);
 		} else if (constant?.type === 'float') {
@@ -1955,8 +2807,15 @@ class FunctionCompiler {
 
 	// Where upvalue n's value is, by its address in POINTER, with the upvalue itself in AUX
 	#upvalue(index: number): Ref {
-		this.#uses.closure = true;
-		this.#get(CL).#memory(WASM.i32Load, CL_UPVALS + (index * 4)).#set(AUX);
+		const { call } = this.#frame;
+		if (call) {
+			// its closure is still where the call had it
+			this.#pushPointer(this.#slot(call.register));
+		} else {
+			this.#uses.closure = true;
+			this.#get(CL);
+		}
+		this.#memory(WASM.i32Load, CL_UPVALS + (index * 4)).#set(AUX);
 		this.#get(AUX).#memory(WASM.i32Load, UPVAL_V).#set(POINTER);
 		return { local: POINTER, offset: 0 };
 	}
@@ -2115,7 +2974,7 @@ class FunctionCompiler {
 		}
 		// A nil value might leave the table sparse, so only reserve for constants, the index or a concatenation.
 		const last = decode(this.#code[end - 1] ?? 0);
-		const dense = store.k ? this.proto.constants[store.c]?.type !== 'nil'
+		const dense = store.k ? this.#constantValue(store.c)?.type !== 'nil'
 			: store.c === step.a || (last.op === OP.CONCAT && last.a === store.c);
 		if (!dense) {
 			return 0;
@@ -2207,6 +3066,9 @@ class FunctionCompiler {
 		this.#storeValue(value, () => this.#get(NODE));
 		this.#get(NODE).#pushTag(value).#memory(WASM.i32Store8, TAG);
 		this.#barrier('barrierback', POINTER, value);
+		// an object or class may have a method now that was found further up, or another class
+		const name = this.#stringConstant(key);
+		this.#forgetLookups([...this.#lookups].filter(found => !found.startsWith('field:') && (name === '__index' || found.endsWith(`:${name}`))));
 		this.#br(1).#op(WASM.end);
 		this.#helper(pc + 1).#pushAddress(table).#address(this.#constant(key))
 			.#pushAddress(value)
@@ -2215,14 +3077,19 @@ class FunctionCompiler {
 		this.#forgetCaptured();
 	}
 
+	#stringConstant(index: number): string {
+		const constant = this.#constantValue(index);
+		return constant?.type === 'string' ? constant.value : '';
+	}
+
 	// Does what #findField does, but for a field found before in the block uses its node, leaving POINTER as it is and
 	// returning true
 	#fieldNode(table: Source, key: number): boolean {
 		if (!('register' in table) || this.#captured.has(table.register)) {
-			this.#findField(table, key);
+			this.#findSharedField(table, key);
 			return false;
 		}
-		const name = `${table.register}:${key}`;
+		const name = `${table.register}:${this.#stringConstant(key)}`;
 		const local = this.#namedLocal(`node:${name}`, I32);
 		const found = this.#nodes.has(name);
 		if (found) {
@@ -2231,7 +3098,7 @@ class FunctionCompiler {
 				.#brIf(0);
 		} else {
 			this.#nodes.set(name, local);
-			this.#findField(table, key);
+			this.#findSharedField(table, key);
 			this.#get(NODE).#set(local);
 		}
 		return found;
@@ -2244,22 +3111,58 @@ class FunctionCompiler {
 			.#brIf(0);
 	}
 
-	/**
-	 * Finds the node of the table in 'table' whose key is the short string K[key], as luaH_getshortstr does, leaving it in
-	 * NODE and the table in POINTER, or without one leaves the block this is in.
-	 */
-	#findField(table: Source, key: number): void {
+	// Does what #findField does, in a loop remembering where a global or a field of one was, as in math.floor
+	#findSharedField(table: Source, key: number): void {
+		const previous = decode(this.#code[this.#pc - 1] ?? 0);
+		const shared = !('register' in table) || (previous.op === OP.GETTABUP && previous.a === table.register);
+		if (!shared || !this.#looped.has(this.#pc)) {
+			this.#findField(table, key);
+			return;
+		}
+		const owner = 'register' in table ? this.#stringConstant(previous.c) : '';
+		const cache = this.#remember(`field:${owner}:${this.#stringConstant(key)}`);
+		this.#loadTable(table);
+		this.#op(WASM.block, VOID);
+		this.#get(cache.node).#set(NODE).#get(POINTER)
+			.#get(cache.object)
+			.#op(WASM.i32Eq)
+			.#brIf(0);
+		this.#op(WASM.block, VOID, WASM.block, VOID);
+		this.#pushPointer(this.#constant(key)).#set(SCRATCH_TAG);
+		this.#findNode(POINTER, SCRATCH_TAG);
+		this.#br(1).#op(WASM.end);
+		this.#br(2).#op(WASM.end);
+		this.#get(POINTER).#set(cache.object).#get(NODE)
+			.#set(cache.node)
+			.#op(WASM.end);
+	}
+
+	// Has the table in 'table' in POINTER, or when it's no table leaves the block this is in
+	#loadTable(table: Source): void {
 		if (this.#mask(table) !== TABLE) {
 			this.#pushTag(table).#i32(TAGS.get(TABLE) ?? 0).#op(WASM.i32Ne)
 				.#brIf(0);
 		}
 		this.#pushPointer(table).#set(POINTER);
+	}
+
+	/**
+	 * Finds the node of the table in 'table' whose key is the short string K[key], as luaH_getshortstr does, leaving it in
+	 * NODE and the table in POINTER, or without one leaves the block this is in.
+	 */
+	#findField(table: Source, key: number): void {
+		this.#loadTable(table);
 		const string = SCRATCH_TAG;
 		this.#pushPointer(this.#constant(key)).#set(string);
+		this.#findNode(POINTER, string);
+	}
+
+	// Leaves the node of the table with a short string key, each in a local, in NODE, or leaves the block this is in
+	#findNode(table: number, string: number): void {
 		// node + (hash & ~(-1 << lsizenode)) * the size of a node
-		this.#get(POINTER).#memory(WASM.i32Load, T_NODE).#get(string)
+		this.#get(table).#memory(WASM.i32Load, T_NODE).#get(string)
 			.#memory(WASM.i32Load, TS_HASH);
-		this.#i32(-1).#get(POINTER).#memory(WASM.i32Load8U, T_LSIZENODE)
+		this.#i32(-1).#get(table).#memory(WASM.i32Load8U, T_LSIZENODE)
 			.#op(WASM.i32Shl)
 			.#i32(-1)
 			.#op(WASM.i32Xor, WASM.i32And);
@@ -2610,6 +3513,7 @@ class FunctionCompiler {
 		}
 		const { loops, outer } = findLoops(bytecode, shape);
 		this.#loops = loops;
+		this.#looped = new Set(loops.values().flatMap(({ blocks }) => blocks).flatMap(id => this.#blocks[id]?.body ?? []));
 		this.#outer = outer;
 		this.#findWanted();
 		const compiled = new Map(this.#analyze().entries().map(([block, next]) => [block, [...next, ...this.#innerLoops(block)]]));
@@ -2617,12 +3521,19 @@ class FunctionCompiler {
 		if (!this.#shape) {
 			return undefined;
 		}
+		// #bail goes there from inside instructions, so it needs a wasm block to branch out of whatever goes there
+		for (const { id, term } of this.#blocks) {
+			if (term.kind === 'leave' && this.#shape.rpo.has(id)) {
+				this.#shape.merges.add(id);
+			}
+		}
 
 		this.#startBody();
 		this.#get(CI).#memory(WASM.i32Load, 0).#set(POINTER);
 		this.#get(POINTER).#i32(SLOT).#op(WASM.i32Add)
 			.#set(BASE);
-		const { constants, code, closure } = this.#uses;
+		const { code, closure } = this.#uses;
+		const { constants } = this.#root;
 		if (constants || code || closure) {
 			this.#get(POINTER).#memory(WASM.i32Load, 0).#set(CL);
 		}
@@ -2641,7 +3552,6 @@ class FunctionCompiler {
 	}
 }
 
-/** Compiles the functions in the given modules into 'module', adding their indices to 'table'. */
 function isWorthCompiling({ code }: Proto): boolean {
 	if (code.length <= MAX_STRAIGHT_CODE) {
 		return true;
@@ -2653,22 +3563,39 @@ function isWorthCompiling({ code }: Proto): boolean {
 	return loops && code.length <= MAX_CODE;
 }
 
+/** Compiles the functions in the given modules into 'module', adding their indices to 'table'. */
 export function compileBaseline(chunks: Map<string, Proto>, module: BaselineModule, table: number[]): BaselineInfo[] {
 	const infos: BaselineInfo[] = [];
-	for (const [name, main] of chunks) {
-		for (const node of protoNodes(main)) {
+	const modules = [...chunks].map(([name, main]) => {
+		return { name, nodes: protoNodes(main) };
+	});
+	const predictor = new CallPredictor(modules.map(({ nodes }) => nodes));
+	const compiled: { node: ProtoNode; nodes: ProtoNode[]; body: FunctionBody; }[] = [];
+	const slots = new Map<ProtoNode, number>();
+	for (const { name, nodes } of modules) {
+		for (const node of nodes) {
 			// a main chunk runs once, when its module loads, which the build's snapshot usually does
-			if (node.proto === main || !isWorthCompiling(node.proto)) {
+			if (!node.parent || !isWorthCompiling(node.proto)) {
 				continue;
 			}
-			const body = new FunctionCompiler(node.proto, module).compile();
+			const body = new FunctionCompiler(node, module, () => new Map()).compile();
 			if (!body) {
 				continue;
 			}
 
-			table.push(module.add(COMPILED_TYPE, body));
-			infos.push({ module: name, path: node.path, line: node.proto.linedefined, name: functionName(node), slot: table.length - 1 });
+			slots.set(node, compiled.length);
+			infos.push({ module: name, path: node.path, line: node.proto.linedefined, name: functionName(node), slot: compiled.length });
+			compiled.push({ node, nodes, body });
 		}
+	}
+	// again, now that each function's slot is known, with the calls to small ones compiled in place
+	const plan: Plan = (node, site) => new Map(predictor.calls(node, site).entries().flatMap(([pc, callee]) => {
+		const slot = slots.get(callee);
+		return slot === undefined ? [] : [[pc, { node: callee, slot: module.tableBase + slot }]];
+	}));
+	for (const { node, body } of compiled) {
+		const inlined = plan(node).size > 0 ? new FunctionCompiler(node, module, plan).compile() : undefined;
+		table.push(module.add(COMPILED_TYPE, inlined ?? body));
 	}
 	return infos;
 }

@@ -48,7 +48,9 @@ _Static_assert(sizeof(Node) == 24 && offsetof(Node, u.key_tt) == 9 && offsetof(N
 _Static_assert(sizeof(unsigned) == 4, "lenhint size");
 _Static_assert(BLACKBIT == 5 && WHITEBITS == 0x18, "GC colors");
 _Static_assert(LUA_VSHRSTR == 0x04 && LUA_VLNGSTR == 0x14 && LUA_VTABLE == 0x05 && LUA_VLCL == 0x06 && BIT_ISCOLLECTABLE == 0x40, "tags");
-_Static_assert(offsetof(lua_State, top) == 8 && offsetof(lua_State, ci) == 16 && offsetof(lua_State, stack_last) == 20 && offsetof(lua_State, hookmask) == 116 && offsetof(lua_State, wl_depth) == 120, "lua_State");
+_Static_assert(offsetof(TString, shrlen) == 7 && offsetof(TString, u) == 12 && offsetof(TString, contents) == 16, "TString");
+_Static_assert(offsetof(global_State, tmname) == 168 && offsetof(global_State, mt) == 268 && TM_INDEX == 0 && TM_GC == 2, "global_State");
+_Static_assert(offsetof(lua_State, top) == 8 && offsetof(lua_State, l_G) == 12 && offsetof(lua_State, ci) == 16 && offsetof(lua_State, stack_last) == 20 && offsetof(lua_State, tbclist) == 32 && offsetof(lua_State, hookmask) == 116 && offsetof(lua_State, wl_depth) == 120, "lua_State");
 
 typedef int32_t (*Compiled)(lua_State *L, CallInfo *ci, int32_t pc);
 
@@ -164,6 +166,33 @@ static int32_t runfunction(lua_State *L, CallInfo *ci) {
 }
 
 /*
+** The frame of a function compiled in place of a call (src/aot/baseline.ts), which only has one while something may look
+** at it. 'next' is the instruction after the call in its caller, whose frame is 'caller'.
+*/
+EXPORT(wl_b_push) CallInfo *wl_b_push(lua_State *L, CallInfo *caller, StkId func, int32_t next, int32_t nresults) {
+	const Proto *p = clLvalue(s2v(func))->p;
+	CallInfo *ci = caller->next;
+	caller->u.l.savedpc = ci_func(caller)->p->code + next;
+	L->ci = caller;
+	if (ci == NULL) {
+		/* a collection for it has to see the function's registers, and whatever is up to the top */
+		ptrdiff_t top = savestack(L, L->top.p);
+		if (L->top.p < func + 1 + p->maxstacksize) {
+			L->top.p = func + 1 + p->maxstacksize;
+		}
+		ci = luaE_extendCI(L, 1);
+		L->top.p = restorestack(L, top);
+	}
+	ci->func.p = func;
+	ci->top.p = func + 1 + p->maxstacksize;
+	ci->callstatus = (l_uint32)(nresults + 1);
+	ci->u.l.savedpc = p->code;
+	ci->u.l.trap = 0;
+	L->ci = ci;
+	return ci;
+}
+
+/*
 ** luaD_precall for a compiled function called with nothing in the way (a full stack, a hook, a kernel to try first):
 ** returns its frame, or NULL to take the general way
 */
@@ -215,9 +244,13 @@ int wl_setmetatable(lua_State *L);
 int wl_byte(lua_State *L);
 int wl_sub(lua_State *L);
 int wl_floor(lua_State *L);
+int wl_ceil(lua_State *L);
+int wl_abs(lua_State *L);
+int wl_sqrt(lua_State *L);
 int wl_max(lua_State *L);
 int wl_min(lua_State *L);
 int wl_tinsert(lua_State *L);
+int wl_tremove(lua_State *L);
 
 enum { NOT_KNOWN,
 	TYPE,
@@ -228,7 +261,8 @@ enum { NOT_KNOWN,
 	FLOOR,
 	MAX,
 	MIN,
-	TINSERT };
+	TINSERT,
+	TREMOVE };
 
 /* which of them a C function is, by its index in the function table */
 #define KNOWN_SIZE 2048
@@ -243,6 +277,17 @@ static void know(lua_CFunction f, lu_byte which) {
 	}
 }
 
+/* what type returns for each type, which the registry keeps */
+static TString *typenames[LUA_NUMTYPES];
+
+static void nametypes(lua_State *L) {
+	for (int type = 0; type < LUA_NUMTYPES; type++) {
+		lua_pushstring(L, ttypename(type));
+		typenames[type] = tsvalue(s2v(L->top.p - 1));
+		lua_rawsetp(L, LUA_REGISTRYINDEX, (const void *)&typenames[type]);
+	}
+}
+
 static void knowfunctions(void) {
 	know(wl_type, TYPE);
 	know(wl_tostring, TOSTRING);
@@ -253,6 +298,7 @@ static void knowfunctions(void) {
 	know(wl_max, MAX);
 	know(wl_min, MIN);
 	know(wl_tinsert, TINSERT);
+	know(wl_tremove, TREMOVE);
 }
 
 /* A string position from the end when negative, as string.sub and string.byte take them; 0 is before the string */
@@ -279,8 +325,8 @@ static int callknown(lua_State *L, lua_CFunction f, StkId ra, int n) {
 			if (n < 1) {
 				return 0;
 			}
-			setsvalue2s(L, ra, luaS_new(L, ttypename(ttype(a))));
-			break;
+			setsvalue2s(L, ra, typenames[ttype(a)]);
+			return 2;
 		}
 		case TOSTRING: {
 			/* a number's metatable may have __tostring */
@@ -375,6 +421,20 @@ static int callknown(lua_State *L, lua_CFunction f, StkId ra, int n) {
 			luaC_barrierback(L, obj2gco(t), &value);
 			return 1;
 		}
+		case TREMOVE: {
+			if (n != 1 || !ttistable(a) || hvalue(a)->metatable != NULL) {
+				return 0;
+			}
+			Table *t = hvalue(a);
+			lua_Unsigned last = luaH_getn(L, t);
+			if (last == 0 || last > t->asize) {
+				return 0;
+			}
+			lu_byte *tag = getArrTag(t, last - 1);
+			farr2val(t, last - 1, *tag, result);
+			*tag = LUA_VNIL;
+			return 2;
+		}
 		default: {
 			return 0;
 		}
@@ -383,18 +443,6 @@ static int callknown(lua_State *L, lua_CFunction f, StkId ra, int n) {
 	L->top.p = ra + 1;
 	luaC_condGC(L, (void)0, (void)0);
 	return 2;
-}
-
-/* A single byte for compiled string.byte(s, i), or -1 for the interpreter to run the call. */
-EXPORT(wl_b_byte) int32_t wl_b_byte(lua_State *L, StkId ra) {
-	const TValue *s = s2v(ra + 1);
-	const TValue *index = s2v(ra + 2);
-	if (!ttislcf(s2v(ra)) || fvalue(s2v(ra)) != wl_byte || L->hookmask || !ttisstring(s) || !ttisinteger(index)) {
-		return -1;
-	}
-	TString *text = tsvalue(s);
-	lua_Unsigned at = l_castS2U(ivalue(index)) - 1;
-	return at < tsslen(text) ? cast_uchar(getstr(text)[at]) : -1;
 }
 
 /* Attaches the compiled function at table index 'fn' to a prototype, as wl_aot_attach does kernels */
@@ -417,7 +465,10 @@ EXPORT(wl_base_attach) int32_t wl_base_attach(const char *name, size_t namelen, 
 	}
 	p->wl_code = (unsigned)fn;
 	p->wl_direct = p->wl_kernel == 0 ? p->wl_code : 0;
-	knowfunctions();
+	if (typenames[0] == NULL) {
+		nametypes(L);
+		knowfunctions();
+	}
 	return 1;
 }
 
@@ -473,8 +524,31 @@ static inline const TValue *field(const Table *t, const TString *key) {
 	}
 }
 
+/* What objects with this metatable inherit for a key, or NULL when that takes more than looking in tables */
+EXPORT(wl_b_method) const TValue *wl_b_method(lua_State *L, const Table *mt, const TString *key) {
+	for (int level = 0; level < 3 && !checknoTM(mt, TM_INDEX); level++) {
+		const TValue *class = field(mt, G(L)->tmname[TM_INDEX]);
+		if (class == NULL || !ttistable(class)) {
+			return NULL;
+		}
+		const TValue *value = field(hvalue(class), key);
+		if (value != NULL) {
+			return value;
+		}
+		mt = hvalue(class)->metatable;
+	}
+	return NULL;
+}
+
 /* ra := t[key] for a short string key (OP_GETFIELD, OP_GETTABUP, OP_SELF) */
 EXPORT(wl_b_getfield) void wl_b_getfield(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, const TValue *t, TString *key) {
+	if (ttisstring(t)) {
+		const TValue *value = wl_b_method(L, G(L)->mt[LUA_TSTRING], key);
+		if (value != NULL) {
+			setobj2s(L, ra, value);
+			return;
+		}
+	}
 	lu_byte tag = LUA_VNOTABLE;
 	const TValue *of = t;
 	/* a method, or another field an object's class has, is in the first or second table */
@@ -680,6 +754,19 @@ EXPORT(wl_b_tailcall) int32_t wl_b_tailcall(lua_State *L, CallInfo *ci, const In
 	return BASE_RETURNED;
 }
 
+/*
+** Has the interpreter finish a function compiled in place of a call, from its instruction 'pc', now that it has a frame.
+** Returns what wl_b_call does.
+*/
+EXPORT(wl_b_leave) int32_t wl_b_leave(lua_State *L, CallInfo *ci, int32_t pc) {
+	const Instruction *code = ci_func(ci)->p->code + pc;
+	L->wl_depth++;
+	if (GET_OPCODE(*code) == OP_TAILCALL && !L->hookmask) {
+		pc = wl_b_tailcall(L, ci, code + 1, ci->func.p + 1 + GETARG_A(*code), GETARG_B(*code), GETARG_C(*code), GETARG_k(*code));
+	}
+	return wl_b_finish(L, ci, pc);
+}
+
 /* Returns b - 1 values from ra, or up to the top when b is 0 (OP_RETURN) */
 EXPORT(wl_b_return) void wl_b_return(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t b, int32_t nparams1, int32_t close) {
 	int n = b != 0 ? b - 1 : cast_int(L->top.p - ra);
@@ -806,6 +893,29 @@ static int32_t calliterator(lua_State *L, CallInfo *ci, const Instruction *saved
 	setobjs2s(L, ra + 3, ra);
 	return wl_b_call(L, ci, savedpc, ra + 3, 3, c);
 }
+
+/*
+** Addresses compiled code compares and loads from, which src/aot/link.ts reads out of these functions: what ipairs returns
+** first, and the library functions it does in place of a call
+*/
+#define ADDRESS(name, what) \
+	EXPORT(wl_b_at_##name) \
+	int32_t wl_b_at_##name(void) { \
+		return (int32_t)(intptr_t)(what); \
+	}
+ADDRESS(ipairs, wl_ipairsaux)
+ADDRESS(next, wl_next)
+ADDRESS(type, wl_type)
+ADDRESS(setmetatable, wl_setmetatable)
+ADDRESS(floor, wl_floor)
+ADDRESS(ceil, wl_ceil)
+ADDRESS(abs, wl_abs)
+ADDRESS(sqrt, wl_sqrt)
+ADDRESS(max, wl_max)
+ADDRESS(min, wl_min)
+ADDRESS(byte, wl_byte)
+ADDRESS(insert, wl_tinsert)
+ADDRESS(typenames, typenames)
 
 /* Steps a generic for loop (OP_TFORCALL), over tables as the lvm.c patch does in place of calling next or the ipairs iterator */
 EXPORT(wl_b_tforcall) int32_t wl_b_tforcall(lua_State *L, CallInfo *ci, const Instruction *savedpc, StkId ra, int32_t c) {

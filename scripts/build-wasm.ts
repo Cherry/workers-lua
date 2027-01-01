@@ -405,6 +405,9 @@ const PATCHES: Patch[] = [
 		why: 'names the functions csrc/baseline.c does without a call',
 		replacements: [
 			['static int math_floor (lua_State *L) {', '#define math_floor wl_floor\nint wl_floor (lua_State *L) {'],
+			['static int math_ceil (lua_State *L) {', '#define math_ceil wl_ceil\nint wl_ceil (lua_State *L) {'],
+			['static int math_abs (lua_State *L) {', '#define math_abs wl_abs\nint wl_abs (lua_State *L) {'],
+			['static int math_sqrt (lua_State *L) {', '#define math_sqrt wl_sqrt\nint wl_sqrt (lua_State *L) {'],
 			['static int math_max (lua_State *L) {', '#define math_max wl_max\nint wl_max (lua_State *L) {'],
 			['static int math_min (lua_State *L) {', '#define math_min wl_min\nint wl_min (lua_State *L) {'],
 		],
@@ -415,6 +418,18 @@ const PATCHES: Patch[] = [
 		fixes: true,
 		replacements: [
 			['  ((void)L, (b == 2) ? (a)*(a) : l_mathop(pow)(a,b))', '  ((void)L, (b == 2) ? (a)*(a) : \\\n   (b == 0.5 && (a) >= 0) ? __builtin_sqrt((a) + 0.0) : l_mathop(pow)(a,b))'],
+		],
+	},
+	{
+		file: 'ltable.c',
+		why: 'has next go on from the node it returned last when that has the key it\'s given, as in a pairs loop, without looking the key up',
+		replacements: [
+			['static unsigned findindex (lua_State *L, Table *t, TValue *key,\n', 'static unsigned int wl_lastnode;\n\nstatic unsigned findindex (lua_State *L, Table *t, TValue *key,\n'],
+			[
+				'  else {\n    const TValue *n = getgeneric(t, key, 1);\n',
+				'  else if (wl_lastnode < sizenode(t) && keytt(gnode(t, wl_lastnode)) == rawtt(key) &&\n           keyival(gnode(t, wl_lastnode)) == val_(key).i)\n    return (wl_lastnode + 1) + asize;\n  else {\n    const TValue *n = getgeneric(t, key, 1);\n',
+			],
+			['      getnodekey(L, s2v(key), n);\n      setobj2s(L, key + 1, gval(n));\n', '      wl_lastnode = i;\n      getnodekey(L, s2v(key), n);\n      setobj2s(L, key + 1, gval(n));\n'],
 		],
 	},
 	{
@@ -685,11 +700,19 @@ const PATCHES: Patch[] = [
 				'  else\n    return wl_sortless(L, a, b);\n',
 			],
 			['static int tinsert (lua_State *L) {', '#define tinsert wl_tinsert\nint wl_tinsert (lua_State *L) {'],
+			['static int tremove (lua_State *L) {', '#define tremove wl_tremove\nint wl_tremove (lua_State *L) {'],
 			['static int sort (lua_State *L) {\n', 'int wl_sortplain (lua_State *L, lua_Integer count);\n\nstatic int sort (lua_State *L) {\n'],
 			[
 				'    lua_settop(L, 2);  /* make sure there are two arguments */\n    auxsort(',
 				'    lua_settop(L, 2);  /* make sure there are two arguments */\n    if (lua_isnil(L, 2) && wl_sortplain(L, n))\n      return 0;\n    auxsort(',
 			],
+		],
+	},
+	{
+		file: 'lgc.c',
+		why: 'lets a small heap grow by a fixed amount before collecting it, as half of almost nothing is used up at once',
+		replacements: [
+			['  luaE_setdebt(g, applygcparam(g, MINORMUL, g->GCmajorminor));\n', '  l_mem debt = applygcparam(g, MINORMUL, g->GCmajorminor);\n  luaE_setdebt(g, debt > WL_MINDEBT ? debt : WL_MINDEBT);\n'],
 		],
 	},
 	{

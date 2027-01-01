@@ -40,6 +40,17 @@ class Reader {
 		}
 	}
 
+	s32(): number {
+		let result = 0;
+		for (let shift = 0; ; shift += 7) {
+			const byte = this.byte();
+			result |= (byte & 0x7F) << shift;
+			if ((byte & 0x80) === 0) {
+				return shift < 25 && (byte & 0x40) !== 0 ? result | (-1 << (shift + 7)) : result;
+			}
+		}
+	}
+
 	bytes(length: number): Uint8Array {
 		const slice = this.data.subarray(this.offset, this.offset + length);
 		this.offset += length;
@@ -80,8 +91,10 @@ export class LinkedRuntime implements BaselineModule {
 	readonly #types: string[] = [];
 	readonly #added: FuncType[] = [];
 	readonly #exports = new Map<string, number>();
+	readonly #constants = new Map<string, number>();
 	readonly #functions: { type: number; body: FunctionBody; }[] = [];
 	#functionCount = 0;
+	#importCount = 0;
 	/** The function table's first slot past lua.wasm's own entries, where the added functions go. */
 	readonly tableBase: number;
 
@@ -137,6 +150,7 @@ export class LinkedRuntime implements BaselineModule {
 		if (kind === 0) {
 			body.u32();
 			this.#functionCount++;
+			this.#importCount++;
 		} else if (kind === 1) {
 			throw new Error('lua.wasm imports a table, where compiled functions expect its own');
 		} else if (kind === 2) {
@@ -198,6 +212,26 @@ export class LinkedRuntime implements BaselineModule {
 		return out;
 	}
 
+	// What an exported function that only returns an i32 constant returns
+	#readConstant(name: string): number {
+		const code = this.#sections.find(({ id }) => id === SECTION.code);
+		const index = this.#exports.get(name);
+		if (!code || index === undefined) {
+			throw new Error(`lua.wasm doesn't export ${name}`);
+		}
+		const reader = new Reader(code.payload);
+		reader.u32();
+		for (let skip = index - this.#importCount; skip > 0; skip--) {
+			reader.bytes(reader.u32());
+		}
+		const body = new Reader(reader.bytes(reader.u32()));
+		const [locals, op, value, end] = [body.u32(), body.byte(), body.s32(), body.byte()];
+		if (locals !== 0 || op !== 0x41 || end !== 0x0B) {
+			throw new Error(`${name} returns more than a constant`);
+		}
+		return value;
+	}
+
 	typeIndex(type: FuncType): number {
 		const key = typeKey(type);
 		const index = this.#types.indexOf(key);
@@ -221,6 +255,12 @@ export class LinkedRuntime implements BaselineModule {
 			throw new Error(`lua.wasm doesn't export ${exported}`);
 		}
 		return index;
+	}
+
+	constant(name: string): number {
+		const known = this.#constants.get(name) ?? this.#readConstant(`wl_b_${name}`);
+		this.#constants.set(name, known);
+		return known;
 	}
 
 	/** lua.wasm with the added functions, those in 'table' put in the function table from tableBase, and custom sections. */

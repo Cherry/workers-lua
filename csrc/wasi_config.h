@@ -33,4 +33,7 @@ unsigned int wl_makeseed(void);
 __attribute__((format(printf, 3, 4))) int wl_snprintf(char *restrict out, size_t size, const char *restrict format, ...);
 #define snprintf wl_snprintf
 
+/* how much a heap grows at least before a collection: half of a small one, as bridge.c asks for, is used up at once */
+#define WL_MINDEBT ((l_mem)2 << 20)
+
 #endif

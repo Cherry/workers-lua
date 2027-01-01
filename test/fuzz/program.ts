@@ -104,8 +104,10 @@ waiting.__call = function(_, v) return coroutine.yield(v), v end
 waiting.__close = function(_, e) out('closing', e, coroutine.yield('close')) end
 local function waiter() return setmetatable({}, waiting) end
 -- runs a coroutine to its end, answering each yield with a number
+local driven = false
 local function drive(f, ...)
 	local co = coroutine.create(f)
+	driven = true
 	local results = table.pack(coroutine.resume(co, ...))
 	local n = 0
 	while coroutine.status(co) == 'suspended' do
@@ -114,8 +116,33 @@ local function drive(f, ...)
 		if n > 12 then out('closed', coroutine.close(co)) break end
 		results = table.pack(coroutine.resume(co, n))
 	end
+	driven = false
 	out('ended', table.unpack(results, 1, results.n))
 end
+local calls = 0
+-- where the program is, as the functions around a call tell it
+local function where(first)
+	for level = first or 2, (first or 2) + 2 do
+		local info = debug.getinfo(level, 'nSl')
+		if not info or info.what ~= 'Lua' then break end
+		out(info.name, info.namewhat, info.currentline, (debug.getlocal(level, 1)))
+	end
+end
+-- changes the first variable of a function around a call
+local function assign(level)
+	local name = debug.getlocal(level + 1, 1)
+	if name and not name:find('^%(') and debug.getinfo(level + 1, 'S').what == 'Lua' then debug.setlocal(level + 1, 1, calls) end
+end
+-- has compiled code go on in the interpreter
+local function watch() debug.sethook(function() end, '', 1000000) debug.sethook() end
+-- the same from a metamethod, as a function that calls others isn't compiled in place of its own call
+local effects = setmetatable({}, { __index = function(_, name)
+	if name == 'where' then where(3)
+	elseif name == 'watch' then watch()
+	elseif name == 'yield' then calls = calls + (driven and coroutine.yield(calls) or 1)
+	else assign(name + 1) end
+	return 1
+end })
 local function object(x) return setmetatable({ x = x, f = 0.5, s = 'obj' }, meta) end
 `;
 
@@ -746,13 +773,163 @@ class Generator {
 		}
 	}
 
+	// What a small function does besides its result: nothing, or what shows the frame it runs in
+	#effect(): string {
+		const random = this.#random;
+		return random.chance(0.6) ? '' : `${random.pick([
+			'where()',
+			'calls = calls + 1',
+			`assign(${random.int(1, 3)})`,
+			'if driven then calls = calls + (coroutine.yield(calls) or 1) end',
+			`if calls % 5 == ${random.int(0, 4)} then error('call ' .. calls) end`,
+			`if calls % 7 == ${random.int(0, 6)} then error({ x = calls }) end`,
+			'collectgarbage(\'step\')',
+			'calls = calls + effects.where',
+			'calls = calls + effects.yield',
+			'calls = calls + effects.watch',
+			`calls = calls + effects[${random.int(1, 3)}]`,
+		])} `;
+	}
+
+	// Runs a loop that calls small functions: protected, or in a coroutine
+	#run(body: () => void): void {
+		const random = this.#random;
+		const [start, end] = random.pick([['out(pcall(function()', 'end))'], ['drive(function()', 'end)']] as const);
+		this.#line(start);
+		this.#nested('int', () => {
+			body();
+			this.#line('out(calls)');
+		});
+		this.#line(end);
+	}
+
+	// Classes with small methods, some inherited, called in loops that change what's found where
+	#classes(): void {
+		const random = this.#random;
+		const names = ['first', 'second', 'third', 'x'];
+		const classes: string[] = [];
+		const method = () => {
+			const value = () => this.#expression(random.pick(['int', 'int', 'float', 'str']), 1);
+			return random.pick([
+				() => 'self.x = self.x + a return self.x',
+				() => `if a == ${random.int(0, 3)} then return ${value()} end return a, self.x`,
+				() => `self[${random.pick(['1', '\'y\'', 'a'])}] = a return self.y`,
+				() => `return self:${random.pick(names)}(a - 1)`,
+				() => `local r = self:${random.pick(names)}(a - 1, b) return r, b`,
+				() => 'self.count = (self.count or 0) + 1 if b then return b end',
+				() => `return b, ${value()}, a`,
+				() => 'return (self.x or 1) * a + #{ self.y, a }',
+				() => 'return a .. self.s',
+			])();
+		};
+		for (let count = random.int(1, 3); count > 0; count--) {
+			const name = this.#name('Class');
+			const parent = classes.length > 0 && random.chance(0.6) ? random.pick(classes) : undefined;
+			this.#line(`local ${name} = ${parent ? `setmetatable({}, ${parent})` : '{}'}`);
+			this.#line(`${name}.__index = ${name}`);
+			classes.push(name);
+			for (const label of names.slice(0, 3)) {
+				if (random.chance(0.7)) {
+					// a method calling itself ends where the methods run out of 'a'
+					this.#line(`function ${name}:${label}(a, b) ${this.#effect()}if a < 0 then return b end ${method()} end`);
+				}
+			}
+		}
+		const [objects, object, i] = [this.#name('objects'), this.#name('o'), this.#name('i')];
+		this.#line(`local ${objects} = { ${Array.from({ length: random.int(1, 4) }, () => `setmetatable({ x = ${random.int(0, 9)}, s = 's' }, ${random.pick(classes)})`).join(', ')} }`);
+		this.#run(() => {
+			this.#line(`for ${i} = 1, ${random.int(3, 12)} do`);
+			this.#block(() => {
+				this.#declare('int', i, true);
+				this.#line(`local ${object} = ${objects}[${random.pick(['1', `${i} % #${objects} + 1`])}]`);
+				for (let count = random.int(1, 4); count > 0; count--) {
+					const label = random.pick(names);
+					const args = [`${i} % 4`, this.#expression('int', 1), '7'].slice(0, random.pick([1, 1, 2, 2, 3, 0])).join(', ');
+					this.#line(random.pick([
+						`out(${object}:${label}(${args}))`,
+						`${object}:${label}(${args})`,
+						`local r, q = ${object}:${label}(${args}) out(r, q)`,
+						`${object}.x = (tonumber((${object}:${label}(${args}))) or 0) % 100`,
+						`out(pcall(${object}.${label}, ${object}, ${args || '1'}))`,
+					]));
+					if (!random.chance(0.35)) {
+						continue;
+					}
+
+					const changed = random.pick([object, ...classes]);
+					this.#line(`if ${i} == ${random.int(1, 6)} then ${random.pick([
+						`${changed}.${label} = function(self, a, b) ${this.#effect()}return ${this.#expression('int', 0)}, a end`,
+						`${changed}.${label} = nil`,
+						`rawset(${changed}, '${label}', function() return ${random.int(0, 99)} end)`,
+						`setmetatable(${object}, ${random.pick([...classes, 'meta', '{ __index = function(_, k) return function() return k end end }'])})`,
+						`${random.pick(classes)}.__index = ${random.pick(classes)}`,
+						`for k = 1, 9 do ${changed}['k' .. k] = k end`,
+						'watch()',
+					])} end`);
+				}
+			});
+			this.#line('end');
+		});
+	}
+
+	// Functions that call one they're passed in a loop
+	#higherOrder(): void {
+		const random = this.#random;
+		const name = this.#name('each');
+		const step = () => random.pick([
+			'total = total + (tonumber((fn(v, k))) or 1)',
+			'made[#made + 1] = fn(v)',
+			'if fn(v, k) then total = total + 1 end',
+			'if fn(v, k) == total then return k, v end',
+			'local a, b = fn(v) out(a, b)',
+			'if k > 4 then break end fn(v)',
+			'total = fn(total, v)',
+		]);
+		const loop = random.pick([
+			() => `for k = 1, #list do local v = list[k] ${step()} end`,
+			() => `for k, v in ipairs(list) do ${step()} end`,
+			() => `for k, v in next, rawlen(list) > 0 and list or {} do ${step()} end`,
+			() => `local k = 0 while k < #list do k = k + 1 local v = list[k] ${step()} end`,
+			() => `for k, v in ipairs(list) do for n = 1, 2 do local was = total ${step()} if was == n then break end end end`,
+		])();
+		this.#line(`local function ${name}(list, fn, total) local made = {} total = total or 0 ${loop} return total, #made, made[1] end`);
+		const callback = () => {
+			const value = random.pick(['a', 'a * 2', 'a + calls', 'a > 3', 'a, b', 'kept', '(a or 0) + (b or 0)', 'a .. \'!\'', '{ a }', 'nil']);
+			return random.pick([
+				`function(a, b) ${this.#effect()}return ${value} end`,
+				`function(a, b) ${this.#effect()}kept = a if b == 2 then return end return ${value} end`,
+				`function(a) ${this.#effect()}kept = ${name}({ 1, 2 }, function(c) return c + kept end) return ${value} end`,
+				...(random.chance(0.15) ? ['math.type', 'math.abs', 'object(1)', 'nil'] : []),
+			]);
+		};
+		this.#run(() => {
+			this.#line('local kept = 1');
+			const shared = this.#name('shared');
+			this.#line(`local ${shared} = ${callback()}`);
+			for (let count = random.int(1, 3); count > 0; count--) {
+				const list = random.pick([`{ ${Array.from({ length: random.int(0, 7) }, () => this.#literal(random.chance(0.1) ? random.pick(TYPES) : 'int')).join(', ')} }`, '{ 1, 2, nil, 4 }', 'object(1)']);
+				const call = `${name}(${[list, random.pick([shared, callback(), callback(), `(calls % 2 == 0 and ${callback()} or ${callback()})`]), ...(random.chance(0.3) ? ['2'] : [])].join(', ')})`;
+				this.#line(random.chance(0.5) ? `out(${call})` : `for ${this.#name('i')} = 1, 3 do local r, n = ${call} out(r, n, plain(kept)) end`);
+			}
+		});
+	}
+
 	program(): string {
 		for (let i = this.#random.int(4, 9); i > 0; i--) {
-			if (this.#random.chance(0.5)) {
-				this.#kernel();
-			} else {
-				this.#function();
-			}
+			this.#random.pick([
+				() => {
+					this.#kernel();
+				},
+				() => {
+					this.#function();
+				},
+				() => {
+					this.#classes();
+				},
+				() => {
+					this.#higherOrder();
+				},
+			])();
 		}
 		return `${PRELUDE}\n${this.#lines.join('\n')}\nreturn { run = function() return table.concat(log, '\\n') end }\n`;
 	}

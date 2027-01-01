@@ -55,6 +55,15 @@ function load(modules: Map<string, Uint8Array>, result?: BuildResult): { vm: Lua
 	return { vm, main };
 }
 
+// What a project's run() returns in the interpreter and then compiled
+async function runs(root: string): Promise<unknown[]> {
+	const result = await build({ root, snapshot: false });
+	const modules = bytecode(result);
+	return [load(modules).main.run?.(), load(modules, result).main.run?.()];
+}
+
+const twice = (expected: string) => [expected, expected];
+
 describe('compiled functions', () => {
 	it('give the interpreter\'s results for every operation, metamethod, call, yield and error', async () => {
 		const result = await build({ root: fixture, snapshot: false });
@@ -201,6 +210,153 @@ describe('compiled functions', () => {
 		const { main } = load(bytecode(result), result);
 		expect(main.run?.()).toBe(55);
 	}, 30000);
+
+	it('have the frames Lua has for functions compiled in place of a call', async () => {
+		const root = project(`
+			local seen = {}
+			local function where()
+				local names = {}
+				for level = 3, 5 do
+					local info = debug.getinfo(level, 'nl')
+					names[#names + 1] = tostring(info.name) .. ':' .. info.currentline
+				end
+				seen[#seen + 1] = table.concat(names, '<')
+			end
+			local effects = {}
+			-- calls from a metamethod, as a function that calls others isn't compiled in place
+			local effect = setmetatable({}, { __index = function(_, name) local result = effects[name]() return result end })
+			effects.where = where
+			function effects.rename() debug.setlocal(4, 1, 40) end
+			function effects.wait() return (coroutine.yield(1)) end
+			local function inner(value) local _ = effect.where return value + 1 end
+			local function outer(value) return (inner(value)) end
+			local function fails(value) return value.missing.field end
+			local function renames(value) local _ = effect.rename return value end
+			local function renamed(value) return value + renames(0) + 2 end
+			local function waits(value) return value + effect.wait end
+			local function measure(text) return text:len() end
+			function constructor(value) return value end
+			return { run = function()
+				local out = {}
+				for i = 1, 2 do out[#out + 1] = outer(i) end
+				for i = 1, 2 do out[#out + 1] = renamed(i) end
+				for i = 1, 2 do out[#out + 1] = select(2, pcall(function() for _ = 1, 2 do fails({ i }) end end)) end
+				local co = coroutine.wrap(function() local sum = 0 for i = 1, 3 do sum = sum + waits(i) end return sum end)
+				out[#out + 1] = co() + co(10) + co(20) + co(30)
+				for i = 1, 2 do out[#out + 1] = measure('abc') + constructor(i) end
+				return table.concat(seen, ' ') .. '|' .. table.concat(out, ',')
+			end }
+		`);
+		expect(await runs(root)).toEqual(twice('inner:17<outer:18<nil:27 inner:17<outer:18<nil:27'
+			+ '|2,3,42,42,src/main.lua:19: attempt to index a nil value (field \'missing\'),src/main.lua:19: attempt to index a nil value (field \'missing\'),69,4,5'));
+	});
+
+	it('call the methods an object has now, after its class, metatable or fields change in a loop', async () => {
+		const root = project(`
+			local Base, Derived, Other = {}, {}, {}
+			Base.__index, Derived.__index, Other.__index = Base, Derived, Other
+			setmetatable(Derived, Base)
+			function Base:name() return 'base' end
+			function Other:name() return 'other' end
+			return { run = function()
+				local object, out = setmetatable({}, Derived), {}
+				for i = 1, 9 do
+					out[i] = object:name()
+					if i == 1 then function Derived:name() return 'derived' end
+					elseif i == 2 then object.name = function() return 'own' end
+					elseif i == 3 then object.name = nil
+					elseif i == 4 then Derived.name = nil
+					elseif i == 5 then setmetatable(object, Other)
+					elseif i == 6 then Other.__index = function() return function() return 'made' end end
+					elseif i == 7 then Other.__index = Derived
+					elseif i == 8 then for n = 1, 50 do Base['method' .. n] = n end Base.name = function() return 'grown' end end
+				end
+				return table.concat(out, ',')
+			end }
+		`);
+		expect(await runs(root)).toEqual(twice('base,derived,own,derived,base,other,made,base,grown'));
+	});
+
+	it('run a function passed to another compiled in place, whichever it is, and close its loop\'s variable', async () => {
+		const root = project(`
+			local function find(list, fn)
+				for i, value in ipairs(list) do if fn(value) then return i, value end end
+				return 'none'
+			end
+			local function each(closed, fn)
+				for value in function(_, last) return (last or 0) < 3 and (last or 0) + 1 or nil end, nil, nil, closed do
+					if fn(value) then return value end
+				end
+			end
+			return { run = function()
+				local out, closed = {}, 0
+				local function count(value) closed = closed + value return false end
+				for round = 1, 3 do
+					out[#out + 1] = find({ 5, 6, 7 }, function(value) return value > round + 4 end)
+					out[#out + 1] = find({ 1 }, round == 2 and count or function() return true end)
+					local closes = setmetatable({}, { __close = function() closed = closed + 100 end })
+					out[#out + 1] = tostring(each(closes, function(value) return value == round end))
+				end
+				out[#out + 1] = tostring(pcall(each, nil, nil))
+				return table.concat(out, ',') .. ' ' .. closed
+			end }
+		`);
+		expect(await runs(root)).toEqual(twice('2,1,1,3,none,2,none,1,3,false 301'));
+	});
+
+	it('do what library functions do with any argument, and call what replaces them', async () => {
+		const root = project(`
+			local floor, max = math.floor, math.max
+			local function all(...)
+				local out = {}
+				for i = 1, select('#', ...) do
+					local value = select(i, ...)
+					local ok, rounded = pcall(function() return floor(value) end)
+					out[#out + 1] = (ok and math.type(rounded) or 'error') .. ':' .. type(value)
+				end
+				return table.concat(out, ',')
+			end
+			return { run = function()
+				local out = { all(1, -1.5, 2^70, '3', 'x', nil, {}) }
+				for _, pair in ipairs({ { 1, 1.0 }, { 1.0, 1 }, { 2, 1.5 }, { math.maxinteger, 2^63 }, { 10, 9.5 } }) do
+					out[#out + 1] = tostring(max(pair[1], pair[2])) .. '/' .. tostring(math.min(pair[1], pair[2]))
+				end
+				for i = 1, 3 do
+					out[#out + 1] = math.ceil(i - 0.5) .. ':' .. math.abs(-i) .. ':' .. math.sqrt(i * i) .. ':' .. ('abc'):byte(-i)
+					if i == 2 then
+						math.ceil = function() return 'ceil' end
+						type = function() return 'type' end
+					end
+				end
+				out[#out + 1] = type(1)
+				local list = {}
+				for i = 1, 3 do table.insert(list, i) end
+				local watched = setmetatable({}, { __newindex = function(t, k, v) rawset(t, k, v * 2) end })
+				for i = 1, 3 do table.insert(watched, i) end
+				out[#out + 1] = table.concat(list) .. table.concat(watched) .. table.remove(list) .. #list
+				return table.concat(out, ' ')
+			end }
+		`);
+		expect(await runs(root)).toEqual(twice('integer:number,integer:number,float:number,integer:string,error:string,error:nil,error:table'
+			+ ' 1/1 1.0/1.0 2/1.5 9.2233720368547758e+18/9223372036854775807 10/9.5 1:1:1.0:99 2:2:2.0:98 ceil:3:3.0:97 type 12324632'));
+	});
+
+	it('collect objects whose class has a finalizer, and keep a protected metatable', async () => {
+		const root = project(`
+			local collected = 0
+			local Plain, Final = {}, { __gc = function() collected = collected + 1 end }
+			Plain.__index = Plain
+			local function make(class) return setmetatable({ 1 }, class) end
+			return { run = function()
+				for i = 1, 10 do make(i % 2 == 0 and Plain or Final) end
+				collectgarbage()
+				local locked = setmetatable({}, { __metatable = 'locked' })
+				local ok, message = pcall(function() return setmetatable(locked, Plain) end)
+				return collected .. ' ' .. tostring(ok) .. ' ' .. message
+			end }
+		`);
+		expect(await runs(root)).toEqual(twice('5 false src/main.lua:10: cannot change a protected metatable'));
+	});
 
 	it('leave out main chunks', async () => {
 		const root = project(`
