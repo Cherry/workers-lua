@@ -67,6 +67,11 @@ local function plain(v)
 	if type(v) == 'table' or type(v) == 'function' then return 'object' end
 	return v
 end
+-- text shows a NaN's sign, and which one two NaNs add up to is up to the engine, so every NaN has the same
+local function unsigned(v)
+	if v ~= v then return 0/0 end
+	return v
+end
 local meta = {}
 meta.__index = function(_, k) if k == 'z' then return 42 end return meta[k] end
 meta.__add = function(a, b) return (rawget(type(a) == 'table' and a or b, 'x') or 1) + 1 end
@@ -243,7 +248,7 @@ class Generator {
 				() => `(${sub('int')} ${random.pick(ARITHMETIC)} ${random.int(-3, 9)})`,
 				() => `(${sub('int')} ${random.pick(BITWISE)} ${sub('int')})`,
 				() => `(${sub('int')} ${random.pick(BITWISE)} ${random.int(-2, 70)})`,
-				() => `(-${sub('int')})`,
+				() => `unsigned(-${sub('int')})`,
 				() => `(~${sub('int')})`,
 				() => `#${this.#operand('ints')}`,
 				() => `#${text()}`,
@@ -269,10 +274,10 @@ class Generator {
 				() => `(${sub('int')} ${random.pick(ARITHMETIC)} ${sub('float')})`,
 				() => `(${sub('int')} / ${sub('int')})`,
 				() => `(${sub('float')} ^ ${random.pick(['2', '0.5', '3', '-1'])})`,
-				() => `(-${sub('float')})`,
+				() => `unsigned(-${sub('float')})`,
 				() => `(${sub('int')} + 0.0)`,
 				() => `${this.#operand('rec')}.f`,
-				() => `math.abs(${sub('float')})`,
+				() => `unsigned(math.abs(${sub('float')}))`,
 				() => `math.max(${sub('float')}, ${sub('int')})`,
 				() => `math.fmod(${sub('float')}, 7.0)`,
 				() => `math.sqrt(${sub('float')})`,
