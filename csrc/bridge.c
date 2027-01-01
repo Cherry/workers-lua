@@ -479,9 +479,13 @@ static void tojs(lua_State *L, int idx, int depth) {
 
 /* ---------------------------------------------------------------- JS -> Lua */
 
+/* what a JavaScript object that Lua holds counts for in when to collect garbage, as its own size isn't known here */
+#define HOST_COST 8192
+
 /* Not inlined, as it has many callers and would add kilobytes */
 __attribute__((noinline)) static void newref(lua_State *L, int32_t id) {
 	JsRef *ref = lua_newuserdatauv(L, sizeof(JsRef), 2);
+	luaE_setdebt(G(L), G(L)->GCdebt - HOST_COST);
 	ref->id = id;
 	ref->bound = 0;
 	ref->method = 0;

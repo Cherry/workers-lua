@@ -152,7 +152,7 @@ function registerOf(proto: Proto, index: number): number {
 	return register;
 }
 
-function closurePcs(parent: Proto, childIndex: number): number[] {
+export function closurePcs(parent: Proto, childIndex: number): number[] {
 	const pcs: number[] = [];
 	for (let pc = 0; pc < parent.code.length; pc++) {
 		const i = decode(parent.code[pc] ?? 0);
@@ -324,7 +324,7 @@ function localValue(parent: ProtoNode, register: number, pcs: number[], nodes: P
 }
 
 /** What upvalue 'index' of a function always holds, if that can be shown from the code. */
-function resolveUpvalue(node: ProtoNode, index: number, nodes: ProtoNode[]): UpvalueValue | undefined {
+export function resolveUpvalue(node: ProtoNode, index: number, nodes: ProtoNode[]): UpvalueValue | undefined {
 	let current = node;
 	let upvalueIndex = index;
 	// an upvalue of the enclosing function: follow it out to the function whose local variable it is

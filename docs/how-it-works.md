@@ -92,14 +92,18 @@ Each instruction runs its common case in compiled code:
 - `#` of a string
 - `==` between strings, and between a table and itself
 - numeric loops, and `pairs` and `ipairs` loops
-- calls to other compiled functions, and to C functions such as `string.byte` or `table.insert`
+- methods found through a metatable's `__index` table
+- calls to other compiled functions, and to C functions
+- `type`, `setmetatable`, `table.insert` at the end of an array, `string.byte` of one character, and the common `math` functions, without a call
 
-Other cases, such as a key a table lacks or a table's `__index`, call the runtime from compiled code. The rest, such as an arithmetic metamethod or an error, goes to the interpreter from that instruction, and the function goes back to compiled code at its next loop. So here too, the results and errors are Lua's.
+Short functions also compile in place of calls to them, when the build can tell which function a call most likely reaches and the function makes no calls that need the runtime, such as `gsub`. So do short functions with a loop that are passed another function, like a `map` or `each`, along with the function they're passed. The compiled code checks that it has the function it expected, and makes an ordinary call if not, so replacing a function or method while the program runs still works. Error stacks and `debug` show such calls as usual.
+
+Other cases, such as a key a table lacks, call the runtime from compiled code. The rest, such as an arithmetic metamethod or an error, goes to the interpreter from that instruction, and the function goes back to compiled code at its next loop. So here too, the results and errors are Lua's.
 
 How much faster that is than interpreting depends on what the code does:
 
 - Loops over arrays and fields run about three to four times as fast.
-- Code that mostly calls functions and methods runs two to three times as fast.
+- Code that mostly calls functions and methods runs five to six times as fast.
 - Code that spends its time in the library or making strings, like `/strings` in the [benchmarks](performance.md), gains up to 50%.
 
 ## Patches to Lua
@@ -114,6 +118,8 @@ The wasm build patches Lua for speed (`PATCHES` in `scripts/build-wasm.ts`):
 - A coroutine that yields in a loop goes on in the loop's compiled code, without starting the interpreter.
 - Patterns look characters up in bitmaps (`csrc/pattern.h`), and skip to where their first item can match.
 - Collected JavaScript values are released without a protected call.
+- `next` goes on from the key it returned last without looking it up.
+- A small heap grows by 2 MiB before it's collected. Each JavaScript value Lua holds counts as 8 KiB of that, so finished requests aren't kept for long.
 
 None of these change what Lua code sees, except that `next`'s invalid key error gains the loop's position.
 
